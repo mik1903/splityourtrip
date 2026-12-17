@@ -297,7 +297,7 @@ export default function RootLayout() {
             animation: 'default',
             gestureEnabled: true,
             fullScreenGestureEnabled: true,
-            headerBackTitleVisible: false,
+            headerBackButtonDisplayMode: 'minimal',
             headerBackButtonMenuEnabled: false,
             headerStyle: {
               backgroundColor: colors.card,
@@ -319,7 +319,7 @@ export default function RootLayout() {
           <Stack.Screen name="chat/[id]" options={{ headerShown: false }} />
           <Stack.Screen name="trip/[id]/index" options={{ headerShown: false, title: 'Trip' }} />
           <Stack.Screen name="trip/[id]/info" options={{ headerShown: false, title: 'Trip Info' }} />
-          <Stack.Screen name="trip/[id]/add" options={{ title: 'Add Expense', headerBackTitle: 'Back', headerBackTitleVisible: false }} />
+          <Stack.Screen name="trip/[id]/add" options={{ title: 'Add Expense', headerBackTitle: 'Back', headerBackButtonDisplayMode: 'minimal' }} />
           <Stack.Screen name="trip/[id]/expense/[expenseId]" options={{ headerShown: false }} />
           <Stack.Screen name="join/[code]" options={{ title: 'Join Trip' }} />
           <Stack.Screen name="shared-payment" options={{ title: 'Shared Payment' }} />

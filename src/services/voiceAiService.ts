@@ -1,5 +1,5 @@
 import { Platform } from 'react-native';
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 import { AppStorage } from '../lib/storage';
 import { TripMember, TripBalanceRow } from '../types/database';
 import { matchVoiceTrip, parseSpokenAmount, parseVoiceExpense, matchesContactName, normalizePhonetic } from './voiceExpenseParser';
@@ -523,6 +523,7 @@ export type CopilotActionType =
   | 'CREATE_TRIP'
   | 'DELETE_EXPENSE'
   | 'START_CONTACT_SPLIT'
+  | 'CHOOSE_CONTACT'
   | 'UPDATE_EXPENSE'
   | 'MOVE_EXPENSE'
   | 'CHECK_BALANCES'
@@ -582,6 +583,24 @@ export interface CopilotContactSplitPayload {
   category?: string;
 }
 
+export interface CopilotContactCandidate {
+  id: string;
+  name: string;
+  phoneNumber?: string;
+  hasExistingSplit?: boolean;
+  tripId?: string;
+}
+
+export interface CopilotContactDisambiguationPayload {
+  query: string;
+  candidates: CopilotContactCandidate[];
+  amountRupees?: string;
+  amountPaise?: number;
+  description?: string;
+  category?: string;
+  paymentMode?: 'upi' | 'cash' | 'other';
+}
+
 export interface CopilotMoveExpensePayload {
   fromTripId: string;
   expenseId: string;
@@ -614,6 +633,7 @@ export interface CopilotAction {
   updateExpense?: CopilotUpdateExpensePayload;
   deleteExpense?: CopilotDeleteExpensePayload;
   contactSplit?: CopilotContactSplitPayload;
+  contactDisambiguation?: CopilotContactDisambiguationPayload;
   moveExpense?: CopilotMoveExpensePayload;
   balances?: CopilotBalanceItem[];
   settle?: {
@@ -729,6 +749,227 @@ export function buildStructuredBalanceItems(params: {
   return result;
 }
 
+function isPureStopwordQuery(raw: string): boolean {
+  const tokens = raw.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+  return tokens.every(t => CONTACT_NAME_STOPWORDS.test(t));
+}
+
+function cleanPersonPhrase(raw: string): string | null {
+  const trimmed = raw
+    .replace(/\b(?:from\s*(?:my\s*)?contacts?|in\s*(?:my\s*)?contacts?|please|now|today)\b/gi, '')
+    .trim();
+  if (!trimmed || trimmed.length < 2 || isPureStopwordQuery(trimmed)) return null;
+  // Drop leading stopwords (e.g. "a sonu" -> "sonu")
+  const tokens = trimmed.split(/\s+/).filter(t => t && !CONTACT_NAME_STOPWORDS.test(t));
+  if (tokens.length === 0) return null;
+  return tokens.join(' ').trim();
+}
+
+export function extractTargetContactQuery(prompt: string): string | null {
+  const clean = prompt.trim();
+  // 1. Explicit "contact named X", "named X", "called X"
+  const namedMatch = clean.match(
+    /(?:(?:contact|friend|person)\s+(?:named|called|name)|(?:named|called))\s+([A-Za-z][A-Za-z0-9\s]{1,28}?)(?=\s+(?:and|for|to|with|of|in|on|at|₹|rs\.?|inr|\d)|[.,?!]|$)/i
+  );
+  if (namedMatch?.[1]) {
+    const cleaned = cleanPersonPhrase(namedMatch[1]);
+    if (cleaned) return cleaned;
+  }
+
+  // 2. Hindi / Gujarati postpositions ("Sonu ke sath", "Sonu sathe")
+  const postPosMatch = clean.match(/\b([A-Za-z]{2,20})\s+(?:ke\s+saath|ke\s+sath|sathe)\b/i);
+  if (postPosMatch?.[1]) {
+    const cleaned = cleanPersonPhrase(postPosMatch[1]);
+    if (cleaned) return cleaned;
+  }
+
+  // 3. "split with X", "with X" (skip if X is pronoun/stopword like "her", "him", "all")
+  const withMatches = clean.matchAll(
+    /\b(?:split\s*with|contact\s*split\s*(?:with)?|friend\s*split\s*(?:with)?|split\s*between\s*me\s*and|with)\s+([A-Za-z][A-Za-z0-9\s]{1,28}?)(?=\s+(?:for|of|in|on|at|to|and|instead|not|₹|rs\.?|inr|\d)|[.,?!]|$)/gi
+  );
+  for (const m of withMatches) {
+    if (m[1]) {
+      const cleaned = cleanPersonPhrase(m[1]);
+      if (cleaned) return cleaned;
+    }
+  }
+  return null;
+}
+
+export function findContactCandidates(
+  query: string,
+  contacts: CopilotContactSummary[],
+  trips: Array<{ id: string; name: string; trip_type?: string }>
+): CopilotContactCandidate[] {
+  const normQuery = query.trim().toLowerCase();
+  if (!normQuery || normQuery.length < 2) return [];
+  const qTokens = normQuery.split(/\s+/).filter(t => t.length >= 2);
+
+  const deduped = new Map<string, CopilotContactCandidate>();
+  const nameToKey = new Map<string, string>();
+  const addCandidate = (cand: CopilotContactCandidate) => {
+    const phoneDigits = cand.phoneNumber ? cand.phoneNumber.replace(/\D/g, '').slice(-10) : '';
+    const normName = cand.name.trim().toLowerCase();
+    const existingKey = (phoneDigits && deduped.has(phoneDigits) ? phoneDigits : undefined) || nameToKey.get(normName);
+
+    if (existingKey && deduped.has(existingKey)) {
+      const existing = deduped.get(existingKey)!;
+      if (!existing.tripId && cand.tripId) {
+        existing.tripId = cand.tripId;
+        existing.hasExistingSplit = true;
+      }
+      if (!existing.phoneNumber && cand.phoneNumber) {
+        existing.phoneNumber = cand.phoneNumber;
+      }
+      return;
+    }
+
+    const key = phoneDigits || normName;
+    deduped.set(key, cand);
+    nameToKey.set(normName, key);
+  };
+
+  for (const c of contacts) {
+    if (c.name && c.name.trim()) {
+      addCandidate({
+        id: c.id,
+        name: c.name.trim(),
+        phoneNumber: c.phoneNumber,
+      });
+    }
+  }
+
+  for (const t of trips) {
+    const isFriendSplit =
+      t.trip_type === 'friend_split' ||
+      (typeof t.name === 'string' && t.name.toLowerCase().startsWith('split with '));
+    if (isFriendSplit && t.name) {
+      const friendName = t.name.replace(/^split with\s+/i, '').trim();
+      if (friendName) {
+        addCandidate({
+          id: t.id,
+          name: friendName,
+          hasExistingSplit: true,
+          tripId: t.id,
+        });
+      }
+    }
+  }
+
+  const matches: Array<{ cand: CopilotContactCandidate; score: number }> = [];
+  for (const cand of deduped.values()) {
+    const normName = cand.name.toLowerCase().trim();
+    const words = normName.split(/\s+/).filter(Boolean);
+
+    let score = 0;
+    if (normName === normQuery) {
+      score = 100;
+    } else if (words.some(w => w === normQuery)) {
+      score = 80;
+    } else if (normQuery.length >= 3 && normName.includes(normQuery)) {
+      score = 60;
+    } else if (
+      qTokens.every(qt => words.some(w => matchesContactName(qt, w))) ||
+      matchesContactName(query, cand.name)
+    ) {
+      score = 45;
+    }
+
+    if (score > 0) {
+      if (cand.hasExistingSplit) score += 5;
+      matches.push({ cand, score });
+    }
+  }
+
+  matches.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return a.cand.name.localeCompare(b.cand.name);
+  });
+
+  return matches.map(m => m.cand);
+}
+
+function resolveDisambiguationReply(
+  cleanPrompt: string,
+  disambig: CopilotContactDisambiguationPayload
+): CopilotContactCandidate | null {
+  const lower = cleanPrompt.toLowerCase().trim();
+  const candidates = disambig.candidates || [];
+  if (candidates.length === 0) return null;
+
+  // 1. Ordinal selection ("first", "1", "second one", "2", "last")
+  const ordinalWords: Array<[RegExp, number]> = [
+    [/\b(?:1|first|1st|one)\b/i, 0],
+    [/\b(?:2|second|2nd|two)\b/i, 1],
+    [/\b(?:3|third|3rd|three)\b/i, 2],
+    [/\b(?:4|fourth|4th|four)\b/i, 3],
+    [/\b(?:5|fifth|5th|five)\b/i, 4],
+    [/\b(?:6|sixth|6th|six)\b/i, 5],
+  ];
+  for (const [rx, idx] of ordinalWords) {
+    if (rx.test(lower) && candidates[idx]) {
+      return candidates[idx];
+    }
+  }
+  if (/\blast\b/i.test(lower)) {
+    return candidates[candidates.length - 1];
+  }
+
+  // 2. Direct name / partial name / phone match
+  const exact = candidates.find(c => c.name.toLowerCase().trim() === lower);
+  if (exact) return exact;
+
+  const partial = candidates.filter(
+    c =>
+      c.name.toLowerCase().includes(lower) ||
+      lower.includes(c.name.toLowerCase()) ||
+      matchesContactName(lower, c.name) ||
+      (c.phoneNumber && lower.replace(/\D/g, '').length >= 4 && c.phoneNumber.includes(lower.replace(/\D/g, '').slice(-4)))
+  );
+  if (partial.length === 1) return partial[0];
+  return null;
+}
+
+function buildContactChoiceTurn(params: {
+  query: string;
+  candidates: CopilotContactCandidate[];
+  amountRupees?: string;
+  amountPaise?: number;
+  description?: string;
+  category?: string;
+  paymentMode?: 'upi' | 'cash' | 'other';
+}): CopilotTurnResult {
+  const {
+    query,
+    candidates,
+    amountRupees = '0',
+    amountPaise = 0,
+    description = 'Expense',
+    category = 'General',
+    paymentMode = 'upi',
+  } = params;
+  const shown = candidates.slice(0, 8);
+  const namesList = shown.slice(0, 4).map(c => c.name).join(', ');
+  const suffix = candidates.length > 4 ? ` and ${candidates.length - 4} more` : '';
+  return {
+    reply: `I found ${candidates.length} contacts matching "${query}" (${namesList}${suffix}). Which one are you referring to?`,
+    action: {
+      type: 'CHOOSE_CONTACT',
+      status: 'needs_clarification',
+      contactDisambiguation: {
+        query,
+        candidates: shown,
+        amountRupees,
+        amountPaise,
+        description,
+        category,
+        paymentMode,
+      },
+    },
+  };
+}
+
 /**
  * Multi-Turn Conversational Voice AI Copilot for SplitYourTrip
  * Intelligently converses with the user, resolves ambiguities, asks for confirmation,
@@ -786,6 +1027,42 @@ export async function runVoiceCopilot(params: {
   const isNegative = /^(no|nope|nah|cancel|don'?t|stop|nahi|na|rehne\s*do|nakho|mat\s*karo)\b/i.test(lowerPromptDirect);
 
   if (pendingAction) {
+    if (pendingAction.type === 'CHOOSE_CONTACT' && pendingAction.contactDisambiguation && !isNegative) {
+      const disambig = pendingAction.contactDisambiguation;
+      const chosen = resolveDisambiguationReply(cleanPrompt, disambig);
+      if (chosen) {
+        const amtRupees = disambig.amountRupees || '0';
+        const amtPaise = disambig.amountPaise || 0;
+        const desc = disambig.description || 'Expense';
+        const cat = disambig.category || 'General';
+        return {
+          reply:
+            amtPaise > 0
+              ? `Got it! Adding ₹${amtRupees} for ${desc} to split 50-50 with ${chosen.name}.`
+              : `Got it! Starting a 1-on-1 split with ${chosen.name}.`,
+          action: {
+            type: 'START_CONTACT_SPLIT',
+            status: 'confirmed',
+            contactSplit: {
+              contactId: chosen.id,
+              contactName: chosen.name,
+              phoneNumber: chosen.phoneNumber,
+              amountRupees: amtRupees,
+              amountPaise: amtPaise,
+              description: desc,
+              category: cat,
+            },
+          },
+        };
+      }
+      if (!isAffirmative) {
+        return {
+          reply: `Please tap or say which "${disambig.query}" you mean: ${disambig.candidates.slice(0, 4).map(c => c.name).join(', ')}.`,
+          action: { ...pendingAction, status: 'needs_clarification' },
+        };
+      }
+    }
+
     if (isAffirmative) {
       if (pendingAction.type === 'ADD_EXPENSE' || pendingAction.type === 'CONFIRM_ADD_EXPENSE') {
         return {
@@ -894,36 +1171,74 @@ export async function runVoiceCopilot(params: {
       : null
   );
 
-  // 1-on-1 Contact Split Intent check (e.g. "with Kushi", "split with Khushi", "Khushi ke sath")
+  // 1-on-1 Contact Split Intent check (e.g. "with Kushi", "named SONU", "split with Khushi", "Khushi ke sath")
   // Only trigger pure 1-on-1 contact split when NOT targeting an explicit or active group trip.
-  const isExplicitSplitPhrase = /\b(?:split\s*with|contact\s*split|friend\s*split|split\s*between\s*me\s*and)\b/i.test(cleanPrompt);
-  const withPersonMatch = cleanPrompt.match(
-    /\b(?:split\s*with|contact\s*split|friend\s*split|with|sathe|ke\s*saath|ke\s*sath)\s+([A-Za-z]+)\b/i
-  );
+  const isExplicitSplitPhrase =
+    /\b(?:split\s*with|contact\s*split|friend\s*split|split\s*between\s*me\s*and|contact\s+named)\b/i.test(cleanPrompt) ||
+    /\bsplit\b[\s\S]{0,40}\b(?:with|sathe|ke\s*saath|ke\s*sath)\b/i.test(cleanPrompt);
+  const candidatePersonQuery = extractTargetContactQuery(cleanPrompt);
   let matchedPersonContact: CopilotContactSummary | undefined;
-  if (withPersonMatch && withPersonMatch[1]) {
-    const candidateName = withPersonMatch[1].trim();
-    if (!CONTACT_NAME_STOPWORDS.test(candidateName)) {
-      matchedPersonContact = contacts.find(c => matchesContactName(candidateName, c.name));
-      if (!matchedPersonContact) {
-        const friendTrip = trips.find(t => matchesContactName(candidateName, t.name.replace(/^split with\s+/i, '')));
-        if (friendTrip) {
-          matchedPersonContact = {
-            id: friendTrip.id,
-            name: friendTrip.name.replace(/^split with\s+/i, ''),
-            phoneNumber: '',
-          };
-        }
+
+  if (candidatePersonQuery) {
+    const candidateTrip = candidateGroupTrip;
+    const tripMembers = candidateTrip && tripMembersMap ? tripMembersMap[candidateTrip.id] || [] : [];
+    const matchedGroupMember = candidateTrip
+      ? tripMembers.find(m => matchesContactName(candidatePersonQuery, m.display_name))
+      : undefined;
+
+    if (!matchedGroupMember) {
+      const contactMatches = findContactCandidates(candidatePersonQuery, contacts, trips as any);
+      if (contactMatches.length > 1) {
+        const parsedAmount = parseSpokenAmount(cleanPrompt);
+        const parsed = parseVoiceExpense(
+          cleanPrompt,
+          trips as any,
+          currentUserId,
+          currentUserPhone,
+          tripMembersMap as any
+        );
+        const amtRupees = parsedAmount.amountRupees || parsed.amountRupees || '0';
+        const amtPaise = parsedAmount.amountPaise || parsed.amountPaise || 0;
+        const desc = parsed.description && parsed.description !== 'Voice Expense' ? parsed.description : 'Expense';
+        const cat = parsed.category || 'General';
+        return buildContactChoiceTurn({
+          query: candidatePersonQuery,
+          candidates: contactMatches,
+          amountRupees: amtRupees,
+          amountPaise: amtPaise,
+          description: desc,
+          category: cat,
+          paymentMode: parsed.paymentMode || 'upi',
+        });
       }
-      // ONLY create a fallback guest contact if it was an EXPLICIT split command (not incidental 'with [noun]'),
-      // has at least 3 letters, and is definitely not a stopword
-      if (!matchedPersonContact && isExplicitSplitPhrase && candidateName.length >= 3 && !CONTACT_NAME_STOPWORDS.test(candidateName)) {
+
+      if (contactMatches.length === 1) {
+        matchedPersonContact = {
+          id: contactMatches[0].id,
+          name: contactMatches[0].name,
+          phoneNumber: contactMatches[0].phoneNumber,
+        };
+      } else if (
+        (isExplicitSplitPhrase || /\bcontact\b/i.test(cleanPrompt)) &&
+        candidatePersonQuery.length >= 2 &&
+        !CONTACT_NAME_STOPWORDS.test(candidatePersonQuery)
+      ) {
+        const titleCased = candidatePersonQuery
+          .split(/\s+/)
+          .map(w => w.charAt(0).toUpperCase() + w.slice(1))
+          .join(' ');
         matchedPersonContact = {
           id: '',
-          name: candidateName.charAt(0).toUpperCase() + candidateName.slice(1),
+          name: titleCased,
           phoneNumber: '',
         };
       }
+    } else {
+      matchedPersonContact = {
+        id: matchedGroupMember.id,
+        name: matchedGroupMember.display_name,
+        phoneNumber: matchedGroupMember.phone_number || '',
+      };
     }
   }
 
@@ -1187,11 +1502,22 @@ RecentExpenses: ${JSON.stringify(
   }))
 )}
 Contacts: ${JSON.stringify(
-  contacts.slice(0, 35).map(c => ({
-    id: c.id,
-    name: c.name,
-    phone: c.phoneNumber || '',
-  }))
+  (() => {
+    const promptWords = cleanPrompt
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(w => w.length >= 2 && !CONTACT_NAME_STOPWORDS.test(w));
+    const prioritized = [...contacts].sort((a, b) => {
+      const aMatch = promptWords.some(w => a.name.toLowerCase().includes(w)) ? 1 : 0;
+      const bMatch = promptWords.some(w => b.name.toLowerCase().includes(w)) ? 1 : 0;
+      return bMatch - aMatch;
+    });
+    return prioritized.slice(0, 45).map(c => ({
+      id: c.id,
+      name: c.name,
+      phone: c.phoneNumber || '',
+    }));
+  })()
 )}
 Balances: ${JSON.stringify(balanceLines.slice(0, 15))}
 
@@ -1518,39 +1844,27 @@ Output JSON only:
           }
         }
 
-        // Pre-guard 2: If user asked to split with a contact or friend outside of a group trip, NEVER stall with needs_clarification
+        // Pre-guard 2: If user asked to split with a contact or friend outside of a group trip, handle ambiguity cleanly
         const mentionsTripInPrompt = /\btrip\b/i.test(lowerPrompt) || Boolean(matchVoiceTrip(lowerPrompt, trips).trip);
+        const promptPersonQuery = extractTargetContactQuery(userPrompt);
         const isContactSplitIntent =
           !mentionsTripInPrompt &&
-          /\b(contact|friend|friends|split\s*with|sathe|ke\s*saath|ke\s*sath)\b/i.test(lowerPrompt);
+          (/\b(contact|friend|friends|split\s*with|sathe|ke\s*saath|ke\s*sath)\b/i.test(lowerPrompt) || Boolean(promptPersonQuery));
         if (
           isContactSplitIntent &&
           (!action || action.type === 'NONE' || action.status === 'needs_clarification')
         ) {
-          // Check if a contact from contactsSummary matches
-          let matchedContact: CopilotContactSummary | undefined = undefined;
-          for (const c of contacts) {
-            if (c.name && matchesContactName(lowerPrompt, c.name)) {
-              matchedContact = c;
-              break;
-            }
-          }
-          if (!matchedContact) {
-            const friendTrip = trips.find(t => matchesContactName(lowerPrompt, t.name.replace(/^split with\s+/i, '')));
-            if (friendTrip) {
-              matchedContact = {
-                id: friendTrip.id,
-                name: friendTrip.name.replace(/^split with\s+/i, ''),
-                phoneNumber: '',
-              };
-            }
-          }
+          const queryTerm = promptPersonQuery || lowerPrompt;
+          const allMatches = promptPersonQuery
+            ? findContactCandidates(promptPersonQuery, contacts, trips as any)
+            : [];
 
           // Extract amount if present in prompt
+          const parsedAmtObj = parseSpokenAmount(userPrompt);
           const amtMatch = lowerPrompt.match(/(?:₹|rs\.?|inr|rupees?|rupiya|rupaye)?\s*(\d+(?:\.\d+)?)\s*(?:k|thousand|rupees?|rupiya|rupaye)?/i);
-          let parsedAmtRupees = '0';
-          let parsedAmtPaise = 0;
-          if (amtMatch) {
+          let parsedAmtRupees = parsedAmtObj.amountRupees || '0';
+          let parsedAmtPaise = parsedAmtObj.amountPaise || 0;
+          if (!parsedAmtPaise && amtMatch) {
             let num = parseFloat(amtMatch[1]);
             if (/k\b/i.test(userPrompt)) num *= 1000;
             parsedAmtRupees = Math.round(num).toString();
@@ -1558,45 +1872,68 @@ Output JSON only:
           }
 
           // Extract description / category
-          let parsedDesc = 'Expense';
-          let parsedCat = 'General';
-          if (/dinner|lunch|breakfast|food|coffee|chai|nashta|cafe|restaurant|pizza|burger/i.test(lowerPrompt)) {
-            parsedCat = 'Food';
-            parsedDesc = lowerPrompt.match(/dinner|lunch|breakfast|food|coffee|chai|nashta|cafe|restaurant|pizza|burger/i)?.[0] || 'Food';
-            parsedDesc = parsedDesc.charAt(0).toUpperCase() + parsedDesc.slice(1);
-          } else if (/petrol|fuel|diesel|cab|taxi|uber|ola|auto|rickshaw/i.test(lowerPrompt)) {
-            parsedCat = 'Fuel';
-            parsedDesc = lowerPrompt.match(/petrol|fuel|diesel|cab|taxi|uber|ola|auto|rickshaw/i)?.[0] || 'Fuel';
-            parsedDesc = parsedDesc.charAt(0).toUpperCase() + parsedDesc.slice(1);
-          }
+          const parsedVoice = parseVoiceExpense(userPrompt, trips as any, currentUserId, currentUserPhone, tripMembersMap as any);
+          const parsedDesc = parsedVoice.description && parsedVoice.description !== 'Voice Expense' ? parsedVoice.description : 'Expense';
+          const parsedCat = parsedVoice.category || 'General';
 
-          if (matchedContact) {
-            console.log('[voiceAiService] Auto-resolving stalled contact split to START_CONTACT_SPLIT for:', matchedContact.name);
-            action = {
-              type: 'START_CONTACT_SPLIT',
-              status: 'confirmed',
-              contactSplit: {
-                contactId: matchedContact.id,
-                contactName: matchedContact.name,
-                phoneNumber: matchedContact.phoneNumber,
-                amountRupees: parsedAmtRupees,
-                amountPaise: parsedAmtPaise,
-                description: parsedDesc,
-                category: parsedCat as any,
-              },
-            };
-            reply = parsedAmtPaise > 0
-              ? `I found ${matchedContact.name}. Starting a 1-on-1 split with ₹${parsedAmtRupees} for ${parsedDesc}.`
-              : `I found ${matchedContact.name}. Starting a 1-on-1 split.`;
-          } else if (/from\s*(?:my\s*)?contacts?|with\s*(?:a\s*)?contact|find\s*people/i.test(lowerPrompt) && !matchedContact) {
-            action = {
-              type: 'NAVIGATE',
-              status: 'info_only',
-              navigation: { screen: '/(tabs)/friends' },
-            };
-            reply = contacts.length > 0
-              ? `Who from your contacts would you like to split with? I found ${contacts.slice(0, 3).map(c => c.name).join(', ')} in your contacts.`
-              : 'Who from your contacts would you like to split with? Tell me their name to start a 1-on-1 split.';
+          if (allMatches.length > 1 && promptPersonQuery) {
+            const disambigTurn = buildContactChoiceTurn({
+              query: promptPersonQuery,
+              candidates: allMatches,
+              amountRupees: parsedAmtRupees,
+              amountPaise: parsedAmtPaise,
+              description: parsedDesc,
+              category: parsedCat,
+              paymentMode: parsedVoice.paymentMode || 'upi',
+            });
+            action = disambigTurn.action;
+            reply = disambigTurn.reply;
+          } else {
+            let matchedContact: CopilotContactSummary | undefined = allMatches[0]
+              ? { id: allMatches[0].id, name: allMatches[0].name, phoneNumber: allMatches[0].phoneNumber }
+              : undefined;
+            if (!matchedContact && !promptPersonQuery) {
+              matchedContact = contacts.find(c => c.name && matchesContactName(queryTerm, c.name));
+            }
+            if (!matchedContact && promptPersonQuery && !CONTACT_NAME_STOPWORDS.test(promptPersonQuery)) {
+              matchedContact = {
+                id: '',
+                name: promptPersonQuery
+                  .split(/\s+/)
+                  .map(w => w.charAt(0).toUpperCase() + w.slice(1))
+                  .join(' '),
+                phoneNumber: '',
+              };
+            }
+
+            if (matchedContact) {
+              console.log('[voiceAiService] Auto-resolving contact split to START_CONTACT_SPLIT for:', matchedContact.name);
+              action = {
+                type: 'START_CONTACT_SPLIT',
+                status: 'confirmed',
+                contactSplit: {
+                  contactId: matchedContact.id,
+                  contactName: matchedContact.name,
+                  phoneNumber: matchedContact.phoneNumber,
+                  amountRupees: parsedAmtRupees,
+                  amountPaise: parsedAmtPaise,
+                  description: parsedDesc,
+                  category: parsedCat as any,
+                },
+              };
+              reply = parsedAmtPaise > 0
+                ? `I found ${matchedContact.name}. Starting a 1-on-1 split with ₹${parsedAmtRupees} for ${parsedDesc}.`
+                : `I found ${matchedContact.name}. Starting a 1-on-1 split.`;
+            } else if (/from\s*(?:my\s*)?contacts?|with\s*(?:a\s*)?contact|find\s*people/i.test(lowerPrompt) && !matchedContact) {
+              action = {
+                type: 'NAVIGATE',
+                status: 'info_only',
+                navigation: { screen: '/(tabs)/friends' },
+              };
+              reply = contacts.length > 0
+                ? `Who from your contacts would you like to split with? I found ${contacts.slice(0, 3).map(c => c.name).join(', ')} in your contacts.`
+                : 'Who from your contacts would you like to split with? Tell me their name to start a 1-on-1 split.';
+            }
           }
         }
 
@@ -1821,33 +2158,63 @@ Output JSON only:
             }
           }
 
-          // 3. Validate & clean contactSplit fields
+          // 3. Validate & clean contactSplit / catch ambiguous 1-on-1 matches from AI
           if (action?.type === 'START_CONTACT_SPLIT' && action.contactSplit) {
             const cs = action.contactSplit;
             const rawAmt = Number(cs.amountRupees || Math.round((cs.amountPaise || 0) / 100) || 0);
             cs.amountPaise = Math.round(rawAmt * 100);
             cs.amountRupees = rawAmt.toString();
 
-            // Match against known contacts list if possible
-            if (contacts && contacts.length > 0) {
-              const matched = contacts.find(
-                c =>
-                  (cs.contactId && c.id === cs.contactId) ||
-                  (c.name && cs.contactName && c.name.toLowerCase().includes(cs.contactName.toLowerCase())) ||
-                  (c.phoneNumber && cs.phoneNumber && c.phoneNumber.includes(cs.phoneNumber.slice(-8)))
-              );
-              if (matched) {
-                cs.contactId = matched.id;
-                cs.contactName = matched.name;
-                if (!cs.phoneNumber && matched.phoneNumber) {
-                  cs.phoneNumber = matched.phoneNumber;
-                }
+            const queryToVerify = extractTargetContactQuery(userPrompt) || cs.contactName;
+            const candidates = queryToVerify ? findContactCandidates(queryToVerify, contacts, trips as any) : [];
+            if (candidates.length > 1) {
+              return buildContactChoiceTurn({
+                query: queryToVerify,
+                candidates,
+                amountRupees: cs.amountRupees,
+                amountPaise: cs.amountPaise,
+                description: cs.description || 'Expense',
+                category: cs.category || 'General',
+              });
+            }
+
+            if (candidates.length === 1) {
+              cs.contactId = candidates[0].id;
+              cs.contactName = candidates[0].name;
+              if (!cs.phoneNumber && candidates[0].phoneNumber) {
+                cs.phoneNumber = candidates[0].phoneNumber;
               }
             }
 
             const validCats = ['Food', 'Stay', 'Fuel', 'Tickets', 'Groceries', 'General'];
             if (!cs.category || !validCats.includes(cs.category)) {
               cs.category = 'Food';
+            }
+          }
+
+          // Also catch when AI directly picked a "Split with X" 1-on-1 trip despite multiple matching contacts
+          if (
+            (action?.type === 'ADD_EXPENSE' || action?.type === 'CONFIRM_ADD_EXPENSE') &&
+            action.expense
+          ) {
+            const expTrip = trips.find(t => t.id === action?.expense?.tripId);
+            const isFriendSplitTrip =
+              expTrip?.trip_type === 'friend_split' ||
+              (expTrip?.name && expTrip.name.toLowerCase().startsWith('split with '));
+            const spokenQuery = extractTargetContactQuery(userPrompt);
+            if (isFriendSplitTrip && spokenQuery) {
+              const candidates = findContactCandidates(spokenQuery, contacts, trips as any);
+              if (candidates.length > 1) {
+                return buildContactChoiceTurn({
+                  query: spokenQuery,
+                  candidates,
+                  amountRupees: action.expense.amountRupees,
+                  amountPaise: action.expense.amountPaise,
+                  description: action.expense.description,
+                  category: action.expense.category,
+                  paymentMode: action.expense.paymentMode,
+                });
+              }
             }
           }
         }
@@ -1903,8 +2270,40 @@ export function fallbackLocalVoiceParser(params: {
   const clean = userPrompt.trim();
   const lower = clean.toLowerCase();
 
-  // 1. Check affirmative or rejection response to pending action
+  // 1. Check affirmative, disambiguation choice, or rejection response to pending action
   if (pendingAction) {
+    if (pendingAction.type === 'CHOOSE_CONTACT' && pendingAction.contactDisambiguation) {
+      const disambig = pendingAction.contactDisambiguation;
+      const isNegative = /^(no|nope|nah|cancel|don'?t|stop|nahi|na|rehne\s*do|nakho|mat\s*karo)\b/i.test(lower);
+      if (!isNegative) {
+        const chosen = resolveDisambiguationReply(clean, disambig);
+        if (chosen) {
+          const amtRupees = disambig.amountRupees || '0';
+          const amtPaise = disambig.amountPaise || 0;
+          const desc = disambig.description || 'Expense';
+          return {
+            reply:
+              amtPaise > 0
+                ? `Got it! Adding ₹${amtRupees} for ${desc} to split 50-50 with ${chosen.name}.`
+                : `Got it! Starting a 1-on-1 split with ${chosen.name}.`,
+            action: {
+              type: 'START_CONTACT_SPLIT',
+              status: 'confirmed',
+              contactSplit: {
+                contactId: chosen.id,
+                contactName: chosen.name,
+                phoneNumber: chosen.phoneNumber,
+                amountRupees: amtRupees,
+                amountPaise: amtPaise,
+                description: desc,
+                category: disambig.category || 'General',
+              },
+            },
+          };
+        }
+      }
+    }
+
     const isAffirmative = /^(yes|yeah|yep|sure|ok|okay|confirm|add\s*it|do\s*it|go\s*ahead|haan|ha|sahi\s*hai|done|kar\s*do|theek\s*hai|chale|hata\s*do|delete\s*it)\b/i.test(lower);
     const isNegative = /^(no|nope|nah|cancel|don'?t|stop|nahi|na|rehne\s*do|nakho|mat\s*karo)\b/i.test(lower);
 
@@ -2108,10 +2507,81 @@ export function fallbackLocalVoiceParser(params: {
     }
   }
 
-  // 5. Expense Intent with parseVoiceExpense
+  // 5. Check 1-on-1 Contact Split / Ambiguous Contact BEFORE generic trips[0] fallback
   const parsed = parseVoiceExpense(clean, trips as any, currentUserId, currentUserPhone, tripMembersMap as any);
   const mentionsTrip = /\btrip\b/i.test(lower);
   const activeTrip = trips.find(t => t.id === activeTripId);
+  const fallbackContactQuery = extractTargetContactQuery(clean);
+  const activeGroupTrip =
+    parsed.matchedTrip ||
+    (activeTrip && activeTrip.trip_type !== 'friend_split' && !activeTrip.name.toLowerCase().startsWith('split with ')
+      ? activeTrip
+      : null);
+  const activeGroupMembers = activeGroupTrip && tripMembersMap ? tripMembersMap[activeGroupTrip.id] || [] : [];
+  const matchedActiveMember =
+    fallbackContactQuery && activeGroupMembers.some(m => matchesContactName(fallbackContactQuery, m.display_name));
+
+  if (
+    !parsed.matchedTrip &&
+    !mentionsTrip &&
+    !matchedActiveMember &&
+    (/\b(split\s*with|contact\s*split|friend\s*split|sathe|ke\s*saath|ke\s*sath|named|called)\b/i.test(lower) ||
+      Boolean(fallbackContactQuery))
+  ) {
+    const queryStr = fallbackContactQuery || lower;
+    const matches = fallbackContactQuery ? findContactCandidates(fallbackContactQuery, contacts, trips as any) : [];
+    if (matches.length > 1 && fallbackContactQuery) {
+      return buildContactChoiceTurn({
+        query: fallbackContactQuery,
+        candidates: matches,
+        amountRupees: parsed.amountRupees || '0',
+        amountPaise: parsed.amountPaise || 0,
+        description: parsed.description || 'Expense',
+        category: parsed.category || 'General',
+        paymentMode: parsed.paymentMode || 'upi',
+      });
+    }
+
+    let matchedContact: CopilotContactSummary | undefined = matches[0]
+      ? { id: matches[0].id, name: matches[0].name, phoneNumber: matches[0].phoneNumber }
+      : undefined;
+    if (!matchedContact && !fallbackContactQuery) {
+      matchedContact = contacts.find(c => c.name && matchesContactName(queryStr, c.name));
+    }
+    if (!matchedContact && fallbackContactQuery && !CONTACT_NAME_STOPWORDS.test(fallbackContactQuery)) {
+      matchedContact = {
+        id: '',
+        name: fallbackContactQuery
+          .split(/\s+/)
+          .map(w => w.charAt(0).toUpperCase() + w.slice(1))
+          .join(' '),
+        phoneNumber: '',
+      };
+    }
+
+    if (matchedContact) {
+      return {
+        reply: parsed.amountPaise > 0
+          ? `Starting a 1-on-1 split with ${matchedContact.name} for ₹${parsed.amountRupees} (${parsed.description}).`
+          : `Starting a 1-on-1 split with ${matchedContact.name}.`,
+        action: {
+          type: 'START_CONTACT_SPLIT',
+          status: 'confirmed',
+          contactSplit: {
+            contactId: matchedContact.id,
+            contactName: matchedContact.name,
+            phoneNumber: matchedContact.phoneNumber,
+            amountRupees: parsed.amountRupees || '0',
+            amountPaise: parsed.amountPaise || 0,
+            description: parsed.description || 'Expense',
+            category: (parsed.category as any) || 'General',
+          },
+        },
+      };
+    }
+  }
+
+  // 6. Group / Default Trip Expense Intent with parseVoiceExpense
   const isGroupTripCandidate = parsed.matchedTrip || (activeTrip && activeTrip.trip_type !== 'friend_split' && !activeTrip.name.toLowerCase().startsWith('split with ')) || (trips.length > 0 && mentionsTrip);
 
   if (parsed.amountPaise > 0 && (isGroupTripCandidate || !/\b(contact\s*split|friend\s*split|split\s*with\s+(?:a\s+)?contact|from\s*(?:my\s*)?contacts?)\b/i.test(lower))) {
@@ -2155,48 +2625,6 @@ export function fallbackLocalVoiceParser(params: {
             participantMemberIds: participantIds,
             splitAll: parsed.splitAll,
             paymentMode: parsed.paymentMode,
-          },
-        },
-      };
-    }
-  }
-
-  // 6. 1-on-1 Contact Split Intent (Only when outside of group trip or explicit contact intent)
-  if (/\b(split\s*with|contact\s*split|friend\s*split|with|sathe|ke\s*saath|ke\s*sath)\b/i.test(lower)) {
-    let matchedContact: CopilotContactSummary | undefined = undefined;
-    for (const c of contacts) {
-      if (c.name && matchesContactName(lower, c.name)) {
-        matchedContact = c;
-        break;
-      }
-    }
-    if (!matchedContact) {
-      const friendTrip = trips.find(t => matchesContactName(lower, t.name.replace(/^split with\s+/i, '')));
-      if (friendTrip) {
-        matchedContact = {
-          id: friendTrip.id,
-          name: friendTrip.name.replace(/^split with\s+/i, ''),
-          phoneNumber: '',
-        };
-      }
-    }
-
-    if (matchedContact) {
-      return {
-        reply: parsed.amountPaise > 0
-          ? `Starting a 1-on-1 split with ${matchedContact.name} for ₹${parsed.amountRupees} (${parsed.description}).`
-          : `Starting a 1-on-1 split with ${matchedContact.name}.`,
-        action: {
-          type: 'START_CONTACT_SPLIT',
-          status: 'confirmed',
-          contactSplit: {
-            contactId: matchedContact.id,
-            contactName: matchedContact.name,
-            phoneNumber: matchedContact.phoneNumber,
-            amountRupees: parsed.amountRupees || '0',
-            amountPaise: parsed.amountPaise || 0,
-            description: parsed.description || 'Expense',
-            category: (parsed.category as any) || 'General',
           },
         },
       };

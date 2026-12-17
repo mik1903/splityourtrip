@@ -1,5 +1,5 @@
 import { NativeModules, NativeEventEmitter, Platform } from 'react-native';
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 import { parseUpiReceipt, ParsedPayment } from './upiParser';
 import { supabase } from '../lib/supabase';
 
@@ -12,13 +12,7 @@ export interface OcrResult {
   imageUri: string;
 }
 
-// Cluster of high-availability OCR API keys for continuous uptime & zero rate-limiting
-const OCR_SPACE_KEYS = [
-  'K88729578288957',
-  'K89694468688957',
-  'K84562788888957',
-  'helloworld',
-];
+
 
 /**
  * Checks if an image or text was shared into the app via Android SEND intent.
@@ -130,132 +124,20 @@ const getImageManipulator = () => {
   }
 };
 
-/**
- * High-performance text extraction from image URI with multi-engine fallback.
- * Uses on-device base64 conversion and Engine 2 receipt mode.
- */
+/** Read the receipt locally. The caller handles authenticated vision fallback. */
 export async function recognizeTextFromImage(imageUri: string): Promise<string> {
   if (!imageUri) {
     throw new Error('No image URI provided for OCR');
   }
 
-  let bestText = '';
-  let bestAmountConfidence = -1;
-
-  // 1. Android Native Google ML Kit. Keep low-confidence text as a fallback,
-  // but let the cloud engine try when the recognized total is uncertain.
   if (Platform.OS === 'android' && SplitOcr?.recognizeText) {
     try {
-      const text = await SplitOcr.recognizeText(imageUri);
-      if (text && text.trim().length > 0) {
-        const trimmedText = text.trim();
-        bestText = trimmedText;
-        bestAmountConfidence = parseUpiReceipt(trimmedText).confidence.amount;
-        if (bestAmountConfidence >= 0.9) return trimmedText;
-      }
+      return (await SplitOcr.recognizeText(imageUri))?.trim() || '';
     } catch (err) {
-      console.warn('[receiptOcr] Native ML Kit OCR failed, trying cloud engine:', err);
+      console.warn('[receiptOcr] Native ML Kit OCR failed', err);
     }
   }
-
-  // 2. Pre-process and downscale image with ImageManipulator when available for fast cloud OCR.
-  // Resizing to width 1200 keeps text razor-sharp while reducing payload from 5MB to ~200KB,
-  // staying safely within the 1024KB limit of cloud OCR engines.
-  let base64Data = '';
-  const ImageManipulator = getImageManipulator();
-
-  if (ImageManipulator?.manipulateAsync && !imageUri.startsWith('data:image')) {
-    try {
-      const manip = await ImageManipulator.manipulateAsync(
-        imageUri,
-        [{ resize: { width: 1200 } }],
-        { compress: 0.65, format: ImageManipulator.SaveFormat.JPEG, base64: true }
-      );
-      if (manip.base64) {
-        base64Data = `data:image/jpeg;base64,${manip.base64}`;
-      }
-    } catch (err) {
-      console.warn('[receiptOcr] ImageManipulator failed, falling back to FileSystem:', err);
-    }
-  }
-
-  // Fallback to FileSystem if ImageManipulator is not in binary or failed
-  if (!base64Data) {
-    if (imageUri.startsWith('data:image')) {
-      base64Data = imageUri;
-    } else {
-      try {
-        const raw = await FileSystem.readAsStringAsync(imageUri, {
-          encoding: FileSystem.EncodingType.Base64,
-        });
-        base64Data = `data:image/jpeg;base64,${raw}`;
-      } catch (err) {
-        console.warn('[receiptOcr] Could not read file as base64:', err);
-      }
-    }
-  }
-
-  // 3. Cloud OCR Pipeline with key rotation and dual-engine fallback (Engine 2 for receipts, Engine 1 for thermal/paper)
-  const engines = ['2', '1'];
-
-  for (const apiKey of OCR_SPACE_KEYS) {
-    for (const engine of engines) {
-      try {
-        const formData = new FormData();
-        formData.append('apikey', apiKey);
-        formData.append('language', 'eng');
-        formData.append('isOverlayRequired', 'false');
-        formData.append('OCREngine', engine);
-        formData.append('scale', 'true');
-        formData.append('detectOrientation', 'true');
-
-        if (base64Data) {
-          formData.append('base64Image', base64Data);
-        } else {
-          formData.append('file', {
-            uri: imageUri,
-            type: 'image/jpeg',
-            name: 'receipt.jpg',
-          } as any);
-        }
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 12000);
-
-        const res = await fetch('https://api.ocr.space/parse/image', {
-          method: 'POST',
-          body: formData,
-          signal: controller.signal,
-        });
-
-        clearTimeout(timeoutId);
-
-        const json = await res.json();
-        const parsedText = json?.ParsedResults?.[0]?.ParsedText;
-
-        if (parsedText && typeof parsedText === 'string' && parsedText.trim().length > 0) {
-          const cloudText = parsedText.trim();
-          const cloudAmountConfidence = parseUpiReceipt(cloudText).confidence.amount;
-          const cloudImprovesBest = !bestText || cloudAmountConfidence > bestAmountConfidence;
-          if (cloudImprovesBest) {
-            bestText = cloudText;
-            bestAmountConfidence = cloudAmountConfidence;
-          }
-
-          // On non-Android platforms the cloud engine is the primary OCR.
-          // On Android, prefer it when it reads the amount more confidently.
-          if (Platform.OS !== 'android' || cloudImprovesBest || cloudAmountConfidence >= 0.9) {
-            return bestText;
-          }
-        }
-      } catch (err) {
-        console.log(`[receiptOcr] OCR key ${apiKey.slice(0, 4)}... engine ${engine} failed:`, err);
-      }
-    }
-  }
-
-  // If OCR could not detect legible text, return empty string so caller can prompt user gracefully
-  return bestText;
+  return '';
 }
 
 /**

@@ -20,6 +20,7 @@ on:
   push:
     branches:
       - main
+      - release/android-1.0.84
     paths:
       - 'app/**'
       - 'src/**'
@@ -58,30 +59,23 @@ jobs:
           distribution: 'zulu'
           java-version: '17'
 
-      - name: 4. Install Gradle 8.7 with High-Speed Mirror Fallback
+      - name: Install locked dependencies and test
         run: |
-          sudo mkdir -p /opt/gradle
-          curl -fSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" -o /tmp/gradle-8.7-bin.zip https://mirrors.cloud.tencent.com/gradle/gradle-8.7-bin.zip || \
-          curl -fSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" -o /tmp/gradle-8.7-bin.zip https://repo.huaweicloud.com/gradle/gradle-8.7-bin.zip
-          sudo unzip -q -o /tmp/gradle-8.7-bin.zip -d /opt/gradle
-          echo "/opt/gradle/gradle-8.7/bin" >> $GITHUB_PATH
-          chmod +x android/gradlew
-
-      - name: 5. Install Node dependencies
-        run: npm ci
-
-      - name: 5b. Patch expo-modules-core for SDK 36 Compatibility
-        run: node scripts/patch-expo-sdk36.js
+          npm ci --legacy-peer-deps
+          npx tsc --noEmit
+          npx jest --runInBand
 
       - name: 6. Generate .env Configuration
         run: |
           echo "EXPO_PUBLIC_SUPABASE_URL=https://hpjizujbzvwkxvfsoqqd.supabase.co" > .env
           echo "EXPO_PUBLIC_SUPABASE_ANON_KEY=${{ secrets.EXPO_PUBLIC_SUPABASE_ANON_KEY }}" >> .env
-          echo "EXPO_PUBLIC_GROQ_API_KEY=${{ secrets.EXPO_PUBLIC_GROQ_API_KEY }}" >> .env
 
       - name: 7. Configure Android Version Code & Version Name
+        env:
+          CUSTOM_BUILD: ${{ github.event.inputs.build_number }}
         run: |
-          BUILD_NUM="${{ github.event.inputs.build_number }}"
+          BUILD_NUM="$CUSTOM_BUILD"
+          [[ "$BUILD_NUM" =~ ^[0-9]*$ ]]
           if [ -z "$BUILD_NUM" ]; then
             BUILD_NUM=$(node -p "require('./app.json').expo.android?.versionCode || 80")
           fi
@@ -96,7 +90,13 @@ jobs:
       - name: 8. Build Android Production App Bundle (AAB) & APK
         run: |
           cd android
-          gradle bundleRelease assembleRelease --no-daemon -Dorg.gradle.internal.http.socketTimeout=60000 -Dorg.gradle.internal.http.connectionTimeout=60000
+          ./gradlew bundleRelease assembleRelease -Pandroid.enableMinifyInReleaseBuilds=true --no-daemon -Dorg.gradle.internal.http.socketTimeout=60000 -Dorg.gradle.internal.http.connectionTimeout=60000
+
+      - name: Verify 16 KB library alignment and merged release permissions
+        run: |
+          manifest=$(find android/app/build/intermediates/merged_manifest* -path '*/release/*/AndroidManifest.xml' -print -quit)
+          test -f "$manifest"
+          python3 scripts/check-android-release.py android/app/build/outputs/bundle/release/app-release.aab "$manifest"
 
       - name: 9. Upload Artifacts (AAB & APK)
         uses: actions/upload-artifact@v4
@@ -108,13 +108,14 @@ jobs:
           retention-days: 30
 
       - name: 10. Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true' || github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/release/android-1.0.84' || startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true' || github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           files: |
             android/app/build/outputs/bundle/release/*.aab
             android/app/build/outputs/apk/release/*.apk
-          name: SplitYourTrip Android ${{ github.ref_name || format('v{0} (Build {1})', env.APP_VERSION, env.BUILD_NUM) }}
+          name: SplitYourTrip Android v${{ env.APP_VERSION }} (Build ${{ env.BUILD_NUM }})
+          target_commitish: ${{ github.sha }}
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}-android-{1}', env.APP_VERSION, env.BUILD_NUM) }}
           draft: false
           prerelease: false
@@ -131,5 +132,5 @@ jobs:
           serviceAccountJsonPlainText: ${{ secrets.PLAY_STORE_JSON_KEY }}
           packageName: com.splityourtrip
           releaseFiles: android/app/build/outputs/bundle/release/*.aab
-          track: ${{ github.event.inputs.track || 'internal' }}
+          track: ${{ github.event.inputs.track || (github.ref == 'refs/heads/release/android-1.0.84' && env.BUILD_NUM == '84' && 'production') || 'internal' }}
           status: completed

@@ -428,11 +428,6 @@ export default function AddExpenseScreen() {
           text: 'Choose from Gallery',
           onPress: async () => {
             try {
-              const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-              if (!permission.granted) {
-                Alert.alert('Permission Denied', 'Please allow camera roll access to attach photos or receipts.');
-                return;
-              }
               const result = await ImagePicker.launchImageLibraryAsync({
                 mediaTypes: ImagePicker.MediaTypeOptions.Images,
                 allowsEditing: false,
@@ -830,7 +825,7 @@ export default function AddExpenseScreen() {
       <Stack.Screen
         options={{
           title: expenseId ? 'Edit Expense' : 'Add Expense',
-          headerBackTitleVisible: false,
+          headerBackButtonDisplayMode: 'minimal',
           headerBackTitle: 'Back',
           headerLeft: () => (
             <TouchableOpacity

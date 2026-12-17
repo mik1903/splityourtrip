@@ -3818,7 +3818,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         .catch(() => {});
     }
 
-    return !cloudUpdateFailed;
+    return true;
   },
 
   deleteExpense: async (tripId: string, expenseId: string, deleterName?: string) => {
@@ -3927,19 +3927,24 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       }
     } catch {}
 
-    // Cloud delete if configured
-    let cloudDeleteFailed = false;
+    // Cloud delete if configured (offline-first: tombstone + local removal already succeeded)
     if (isSupabaseConfigured && isValidUUID(expenseId)) {
       try {
-        const { error: splitsError } = await supabase.from('expense_splits').delete().eq('expense_id', expenseId);
-        if (splitsError) cloudDeleteFailed = true;
+        await supabase.from('expense_splits').delete().eq('expense_id', expenseId);
         const { error: expenseError } = await supabase.from('expenses').delete().eq('id', expenseId);
-        if (expenseError) cloudDeleteFailed = true;
-        const { error: tripMessageError } = await supabase.from('trip_messages').delete().eq('expense_id', expenseId);
-        if (tripMessageError) cloudDeleteFailed = true;
-        await supabase.from('trip_messages').delete().eq('id', expenseId);
-        await supabase.from('trip_messages').delete().ilike('message', `%${expenseId}%`);
-        await supabase.from('messages').delete().ilike('content', `%${expenseId}%`);
+        if (expenseError) {
+          console.log('deleteExpense cloud expense notice:', expenseError.message);
+        }
+        // Note: trip_messages stores expense metadata inside JSON `message`, so query safely
+        try {
+          await supabase.from('trip_messages').delete().eq('id', expenseId);
+        } catch {}
+        try {
+          await supabase.from('trip_messages').delete().ilike('message', `%${expenseId}%`);
+        } catch {}
+        try {
+          await supabase.from('messages').delete().ilike('content', `%${expenseId}%`);
+        } catch {}
 
         if (isSettlement) {
           if (targetAmount) {
@@ -3970,7 +3975,6 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
           }
         }
       } catch (err: any) {
-        cloudDeleteFailed = true;
         console.log('deleteExpense cloud notice:', err?.message);
       }
     }
@@ -3984,7 +3988,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       useContactsStore.getState().fetchFriendsSummary(activeId).catch(() => {});
     } catch {}
 
-    return !cloudDeleteFailed;
+    return true;
   },
 
   moveExpenseToTrip: async (params: {

@@ -30,7 +30,7 @@ class PlayUpdateModule(private val reactContext: ReactApplicationContext) :
     private val UPDATE_REQUEST_CODE = 4218
 
     private val activityEventListener: ActivityEventListener = object : BaseActivityEventListener() {
-        override fun onActivityResult(activity: Activity?, requestCode: Int, resultCode: Int, data: Intent?) {
+        override fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {
             if (requestCode == UPDATE_REQUEST_CODE) {
                 when (resultCode) {
                     Activity.RESULT_OK -> {
@@ -110,7 +110,7 @@ class PlayUpdateModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun startPlayUpdate(isImmediate: Boolean, promise: Promise) {
-        val currentAct = currentActivity
+        val currentAct = reactContext.currentActivity
         if (currentAct == null) {
             promise.reject("NO_ACTIVITY", "Current activity is null")
             return

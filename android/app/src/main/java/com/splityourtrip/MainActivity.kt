@@ -23,7 +23,7 @@ class MainActivity : ReactActivity() {
     handleIncomingIntent(intent)
   }
 
-  override fun onNewIntent(intent: Intent?) {
+  override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
     handleIncomingIntent(intent)

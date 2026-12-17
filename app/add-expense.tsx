@@ -267,11 +267,6 @@ export default function AddExpenseScreen() {
   // Scan AI Receipt
   const handleScanReceipt = async () => {
     try {
-      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        Alert.alert('Permission Needed', 'Photo access is required to scan receipt screenshots.');
-        return;
-      }
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: false,

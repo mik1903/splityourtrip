@@ -17,7 +17,7 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 import { extractPaymentFromScreenshot, recognizeTextFromImage } from '../services/receiptOcr';
 import { useTheme } from '../theme/useThemeStore';
 import { moderateScale, scaleFont } from '../theme/responsive';
@@ -329,15 +329,6 @@ export default function BillScannerModal({
   const handleSelectFromGallery = async () => {
     if (isProcessing) return;
     try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) {
-        Alert.alert(
-          'Photo Access Needed',
-          'Please allow photo library access to pick bills or screenshots from your device.'
-        );
-        return;
-      }
-
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: false,
