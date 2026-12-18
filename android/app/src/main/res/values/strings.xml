@@ -1,3 +1,7 @@
 <resources>
   <string name="app_name">Split Your Trip</string>
+  <string name="shortcut_add_expense_short">Add Expense</string>
+  <string name="shortcut_add_expense_long">Add a new trip or friend expense</string>
+  <string name="shortcut_voice_assistant_short">Voice Expense</string>
+  <string name="shortcut_voice_assistant_long">Add expense by voice with SplitYourTrip Assistant</string>
 </resources>

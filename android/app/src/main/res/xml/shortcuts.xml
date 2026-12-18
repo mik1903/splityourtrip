@@ -5,4 +5,79 @@
         <data android:mimeType="*/*" />
         <category android:name="com.splityourtrip.category.DIRECT_SHARE_TARGET" />
     </share-target>
+
+    <!-- Static App Shortcuts (long-press launcher icon & Assistant/Gemini discovery) -->
+    <shortcut
+        android:shortcutId="add_expense"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_add_expense_short"
+        android:shortcutLongLabel="@string/shortcut_add_expense_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.splityourtrip"
+            android:targetClass="com.splityourtrip.MainActivity"
+            android:data="splityourtrip://add-expense" />
+        <capability-binding android:key="actions.intent.OPEN_APP_FEATURE">
+            <parameter-binding
+                android:key="feature"
+                android:value="Add Expense" />
+        </capability-binding>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="voice_assistant"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_voice_assistant_short"
+        android:shortcutLongLabel="@string/shortcut_voice_assistant_long">
+        <intent
+            android:action="com.splityourtrip.OPEN_ASSISTANT_DRAWER"
+            android:targetPackage="com.splityourtrip"
+            android:targetClass="com.splityourtrip.AssistantDrawerActivity" />
+        <capability-binding android:key="actions.intent.OPEN_APP_FEATURE">
+            <parameter-binding
+                android:key="feature"
+                android:value="Voice Expense" />
+        </capability-binding>
+    </shortcut>
+
+    <!-- App Actions Capability: "Hey Google, open Add Expense in SplitYourTrip" -->
+    <capability android:name="actions.intent.OPEN_APP_FEATURE">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.splityourtrip"
+            android:targetClass="com.splityourtrip.MainActivity">
+            <url-template android:value="splityourtrip://add-expense{?feature}" />
+            <parameter
+                android:name="feature"
+                android:key="feature" />
+        </intent>
+    </capability>
+
+    <!-- Custom Capability: "Hey Google, add 500 for dinner to Goa in SplitYourTrip" -->
+    <capability android:name="custom.actions.intent.ADD_EXPENSE">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.splityourtrip"
+            android:targetClass="com.splityourtrip.MainActivity">
+            <url-template android:value="splityourtrip://add-expense{?amount,description,tripName,category}" />
+            <parameter
+                android:name="amount"
+                android:key="amount"
+                android:mimeType="https://schema.org/Number" />
+            <parameter
+                android:name="description"
+                android:key="description"
+                android:mimeType="https://schema.org/Text" />
+            <parameter
+                android:name="tripName"
+                android:key="tripName"
+                android:mimeType="https://schema.org/Text" />
+            <parameter
+                android:name="category"
+                android:key="category"
+                android:mimeType="https://schema.org/Text" />
+        </intent>
+    </capability>
 </shortcuts>

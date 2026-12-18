@@ -36,11 +36,46 @@ export default function AddExpenseScreen() {
   const { trips, createTrip, findOrCreateFriendSplitTrip, isLoading: tripsLoading, fetchTrips, initTrips } = useTripStore();
   const { contacts, isLoading: contactsLoading, initContacts, addManualFriend } = useContactsStore();
 
-  const { action, tripId, friendId } = useLocalSearchParams<{
+  const {
+    action,
+    tripId,
+    friendId,
+    tripName,
+    amount,
+    prefillAmount,
+    description,
+    prefillDescription,
+    title,
+    category,
+    prefillCategory,
+    voicePrompt,
+  } = useLocalSearchParams<{
     action?: string;
     tripId?: string;
     friendId?: string;
+    tripName?: string;
+    amount?: string;
+    prefillAmount?: string;
+    description?: string;
+    prefillDescription?: string;
+    title?: string;
+    category?: string;
+    prefillCategory?: string;
+    voicePrompt?: string;
   }>();
+
+  const resolvedPrefillAmount = prefillAmount || amount;
+  const resolvedPrefillDescription = prefillDescription || description || title;
+  const resolvedPrefillCategory = prefillCategory || category;
+
+  const prefillParams = useMemo(() => {
+    const p: Record<string, string> = {};
+    if (resolvedPrefillAmount) p.prefillAmount = resolvedPrefillAmount;
+    if (resolvedPrefillDescription) p.prefillDescription = resolvedPrefillDescription;
+    if (resolvedPrefillCategory) p.prefillCategory = resolvedPrefillCategory;
+    if (voicePrompt) p.voicePrompt = voicePrompt;
+    return p;
+  }, [resolvedPrefillAmount, resolvedPrefillDescription, resolvedPrefillCategory, voicePrompt]);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('trips');
   const [searchQuery, setSearchQuery] = useState('');
@@ -72,7 +107,7 @@ export default function AddExpenseScreen() {
     }
   }, [user?.id]);
 
-  // Handle direct query parameters (e.g. ?tripId=... or ?action=new-trip)
+  // Handle direct query parameters (e.g. ?tripId=..., ?tripName=..., ?amount=..., or ?action=new-trip)
   const handledActionRef = useRef(false);
   useEffect(() => {
     if (handledActionRef.current) return;
@@ -81,9 +116,25 @@ export default function AddExpenseScreen() {
       handledActionRef.current = true;
       router.replace({
         pathname: '/trip/[id]/add',
-        params: { id: tripId },
+        params: { id: tripId, ...prefillParams },
       });
       return;
+    }
+
+    if (tripName && trips.length > 0) {
+      const targetName = tripName.toLowerCase().trim();
+      const matchedTrip =
+        trips.find(t => t.name.toLowerCase().trim() === targetName) ||
+        trips.find(t => t.name.toLowerCase().includes(targetName));
+      if (matchedTrip) {
+        handledActionRef.current = true;
+        router.replace({
+          pathname: '/trip/[id]/add',
+          params: { id: matchedTrip.id, ...prefillParams },
+        });
+        return;
+      }
+      setSearchQuery(tripName);
     }
 
     if (action === 'new-trip') {
@@ -95,7 +146,7 @@ export default function AddExpenseScreen() {
       setActiveTab('friends');
       setShowAddContactModal(true);
     }
-  }, [action, tripId]);
+  }, [action, tripId, tripName, trips, prefillParams]);
 
   // Filtered group trips
   const groupTripsOnly = useMemo(() => {
@@ -172,7 +223,7 @@ export default function AddExpenseScreen() {
     setTimeout(() => {
       router.push({
         pathname: '/trip/[id]/add',
-        params: { id },
+        params: { id, ...prefillParams },
       });
     }, 50);
   };
@@ -187,7 +238,7 @@ export default function AddExpenseScreen() {
       if (targetTrip) {
         router.push({
           pathname: '/trip/[id]/add',
-          params: { id: targetTrip.id },
+          params: { id: targetTrip.id, ...prefillParams },
         });
       }
     } catch (e: any) {
@@ -224,7 +275,7 @@ export default function AddExpenseScreen() {
         setNewTripBudget('');
         router.replace({
           pathname: '/trip/[id]/add',
-          params: { id: created.id },
+          params: { id: created.id, ...prefillParams },
         });
       } else {
         Alert.alert('Error', 'Failed to create trip. Please try again.');
@@ -252,7 +303,7 @@ export default function AddExpenseScreen() {
         setNewContactPhone('');
         router.replace({
           pathname: '/trip/[id]/add',
-          params: { id: targetTrip.id },
+          params: { id: targetTrip.id, ...prefillParams },
         });
       } else {
         Alert.alert('Error', 'Failed to set up 1-on-1 split. Please try again.');
@@ -339,6 +390,31 @@ export default function AddExpenseScreen() {
           <Ionicons name="sparkles" size={17} color="#D97706" />
         </TouchableOpacity>
       </View>
+
+      {Boolean(resolvedPrefillAmount || resolvedPrefillDescription || voicePrompt) && (
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            paddingHorizontal: 16,
+            paddingVertical: 10,
+            backgroundColor: isDark ? 'rgba(59, 130, 246, 0.14)' : '#EFF6FF',
+            borderBottomWidth: 1,
+            borderBottomColor: colors.border,
+          }}
+        >
+          <Ionicons name="mic-outline" size={16} color={colors.primary} />
+          <Text
+            style={{ flex: 1, fontSize: 13, color: colors.text, fontWeight: '500' }}
+            numberOfLines={2}
+          >
+            {voicePrompt
+              ? `Voice: "${voicePrompt}"`
+              : `Ready to add${resolvedPrefillAmount ? ` ${formatCurrencyAmount(Math.round(parseFloat(resolvedPrefillAmount) * 100) || 0, profile?.currency || 'INR')}` : ''}${resolvedPrefillDescription ? ` • ${resolvedPrefillDescription}` : ''}`}
+          </Text>
+        </View>
+      )}
 
       {/* Mode Switcher Tabs */}
       <View style={[styles.tabsRow, { backgroundColor: colors.card, borderBottomColor: colors.border }]}>
