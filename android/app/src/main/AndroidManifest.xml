@@ -111,5 +111,16 @@
             android:name="android.appwidget.provider"
             android:resource="@xml/widget_ai_copilot_info" />
     </receiver>
+
+    <!-- Android 16 AppFunctions Service for headless Gemini / Assistant execution -->
+    <service
+        android:name=".SplitYourTripAppFunctionService"
+        android:permission="android.permission.BIND_APP_FUNCTION_SERVICE"
+        android:exported="true"
+        tools:targetApi="36">
+        <intent-filter>
+            <action android:name="android.app.appfunctions.AppFunctionService" />
+        </intent-filter>
+    </service>
   </application>
 </manifest>
