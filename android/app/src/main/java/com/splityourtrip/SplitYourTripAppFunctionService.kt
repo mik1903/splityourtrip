@@ -271,11 +271,12 @@ class SplitYourTripAppFunctionService : AppFunctionService() {
             } catch (_: Exception) {}
         }
 
-        if (trips.isEmpty() && !userId.isNullOrEmpty()) {
-            trips.addAll(fetchTripsFromSupabase(userId))
+        val resolvedUid = userId
+        if (trips.isEmpty() && !resolvedUid.isNullOrEmpty()) {
+            trips.addAll(fetchTripsFromSupabase(resolvedUid))
         }
 
-        return Pair(userId, trips)
+        return Pair(resolvedUid, trips)
     }
 
     private fun fetchTripsFromSupabase(userId: String): List<TripInfo> {
