@@ -38,6 +38,7 @@ import {
   CopilotAction,
   CopilotRecentExpense,
   CopilotContactSummary,
+  CopilotContactCandidate,
   CopilotMoveExpensePayload,
   CopilotBalanceItem,
   buildStructuredBalanceItems,
@@ -149,6 +150,11 @@ export default function VoiceExpenseModal({
     amountRupees?: string;
     description?: string;
   } | null>(null);
+
+  // Inline Direct Edit state for confirmed Copilot expense cards
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [editAmountText, setEditAmountText] = useState('');
+  const [editDescText, setEditDescText] = useState('');
 
   // Automatic Listening & Status states
   const [isListening, setIsListening] = useState(false);
@@ -511,23 +517,32 @@ export default function VoiceExpenseModal({
         return false;
       }
 
+      const liveTrips = useTripStore.getState().trips;
+      const allTrips = liveTrips.length > 0 ? liveTrips : trips;
       const targetTrip =
-        trips.find(t => t.id === targetData.tripId) ||
-        trips.find(t => t.id === selectedTripId) ||
-        trips.find(t => t.id === defaultTripId) ||
-        trips[0];
+        allTrips.find(t => t.id === targetData.tripId) ||
+        allTrips.find(t => t.id === selectedTripId) ||
+        allTrips.find(t => t.id === defaultTripId) ||
+        allTrips[0];
 
       if (!targetTrip) {
         Alert.alert('No Trip Found', 'Please create a trip first.');
         return false;
       }
 
-      let members = tripMembersMap[targetTrip.id] || rawMembers.filter(m => m.trip_id === targetTrip.id);
+      const liveMembers = useTripStore.getState().members.filter(m => m.trip_id === targetTrip.id);
+      let members =
+        liveMembers.length > 0
+          ? liveMembers
+          : tripMembersMap[targetTrip.id] || rawMembers.filter(m => m.trip_id === targetTrip.id);
       if (!members || members.length === 0) {
         try {
           await loadTripDetails(targetTrip.id);
           members = useTripStore.getState().members.filter(m => m.trip_id === targetTrip.id);
         } catch {}
+      }
+      if (members.length > 0) {
+        setTripMembersMap(prev => ({ ...prev, [targetTrip.id]: members }));
       }
 
       if (!members || members.length === 0) {
@@ -580,6 +595,10 @@ export default function VoiceExpenseModal({
 
       const expenseId = (targetData as any).expenseId || generateUUID();
       (targetData as any).expenseId = expenseId;
+      (targetData as any).tripId = targetTrip.id;
+      (targetData as any).tripName = targetTrip.name;
+      (targetData as any).paidByMemberId = paidBy;
+      (targetData as any).participantMemberIds = participants;
 
       try {
         const success = await addExpense({
@@ -709,11 +728,13 @@ export default function VoiceExpenseModal({
     }): Promise<boolean> => {
       setIsExecutingAction(true);
       try {
+        const liveTrips = useTripStore.getState().trips;
+        const allTrips = liveTrips.length > 0 ? liveTrips : trips;
         const targetTrip =
-          trips.find(t => t.id === targetData.tripId) ||
-          trips.find(t => t.id === selectedTripId) ||
-          trips.find(t => t.id === defaultTripId) ||
-          trips[0];
+          allTrips.find(t => t.id === targetData.tripId) ||
+          allTrips.find(t => t.id === selectedTripId) ||
+          allTrips.find(t => t.id === defaultTripId) ||
+          allTrips[0];
 
         if (!targetTrip) {
           Alert.alert('No Trip Found', 'Could not locate the trip for this expense.');
@@ -744,7 +765,11 @@ export default function VoiceExpenseModal({
           return false;
         }
 
-        let members = tripMembersMap[targetTrip.id] || rawMembers.filter(m => m.trip_id === targetTrip.id);
+        const liveMembers = useTripStore.getState().members.filter(m => m.trip_id === targetTrip.id);
+        let members =
+          liveMembers.length > 0
+            ? liveMembers
+            : tripMembersMap[targetTrip.id] || rawMembers.filter(m => m.trip_id === targetTrip.id);
         if (!members || members.length === 0) {
           try {
             await loadTripDetails(targetTrip.id);
@@ -858,7 +883,24 @@ export default function VoiceExpenseModal({
       amountPaise?: number;
       description?: string;
       category?: string;
-    }): Promise<{ trip: any; expenseAdded: boolean } | null> => {
+    }): Promise<{
+      trip: any;
+      expenseAdded: boolean;
+      createdExpense?: {
+        expenseId: string;
+        tripId: string;
+        tripName: string;
+        description: string;
+        amountPaise: number;
+        amountRupees: string;
+        category: string;
+        paidByMemberId: string;
+        paidByMemberName: string;
+        participantMemberIds: string[];
+        splitAll: boolean;
+        paymentMode: 'upi' | 'cash' | 'other';
+      };
+    } | null> => {
       setIsExecutingAction(true);
       try {
         // Locate contact in contacts summary (with phonetic matching, e.g. Kushi -> Khushi)
@@ -870,7 +912,7 @@ export default function VoiceExpenseModal({
         );
 
         const friendObj = {
-          id: matched?.id || generateUUID(),
+          id: matched?.id || targetData.contactId || generateUUID(),
           name: matched?.name || targetData.contactName,
           phoneNumber: matched?.phoneNumber || targetData.phoneNumber || null,
         };
@@ -881,7 +923,31 @@ export default function VoiceExpenseModal({
           return null;
         }
 
+        // Ensure members for newly created or existing friend split trip are cached cleanly
+        await loadTripDetails(friendTrip.id).catch(() => {});
+        const tripMembers = useTripStore.getState().members.filter(m => m.trip_id === friendTrip.id);
+        if (tripMembers.length > 0) {
+          setTripMembersMap(prev => ({ ...prev, [friendTrip.id]: tripMembers }));
+        }
+
         let expenseAdded = false;
+        let createdExpense:
+          | {
+              expenseId: string;
+              tripId: string;
+              tripName: string;
+              description: string;
+              amountPaise: number;
+              amountRupees: string;
+              category: string;
+              paidByMemberId: string;
+              paidByMemberName: string;
+              participantMemberIds: string[];
+              splitAll: boolean;
+              paymentMode: 'upi' | 'cash' | 'other';
+            }
+          | undefined;
+
         const amtPaise =
           targetData.amountPaise && targetData.amountPaise > 0
             ? targetData.amountPaise
@@ -892,23 +958,50 @@ export default function VoiceExpenseModal({
         if (amtPaise > 0) {
           const desc = (targetData.description || 'Expense').trim();
           const cat = targetData.category || 'General';
-          expenseAdded = await executeSubmitExpense({
+          const amtRupeesStr = targetData.amountRupees || Math.round(amtPaise / 100).toString();
+          const newExpenseId = generateUUID();
+          const myMember = findMyMember(tripMembers, user?.id, currentUserPhone) || tripMembers[0];
+          const allParticipantIds = tripMembers.map(m => m.id);
+
+          const submitPayload: any = {
+            expenseId: newExpenseId,
             amountPaise: amtPaise,
-            amountRupees: targetData.amountRupees || Math.round(amtPaise / 100).toString(),
+            amountRupees: amtRupeesStr,
             description: desc,
             category: cat,
             tripId: friendTrip.id,
+            paidByMemberId: myMember?.id || '',
+            participantMemberIds: allParticipantIds,
             splitAll: true,
-          });
+            paymentMode: 'upi',
+          };
+
+          expenseAdded = await executeSubmitExpense(submitPayload);
+          if (expenseAdded) {
+            createdExpense = {
+              expenseId: submitPayload.expenseId || newExpenseId,
+              tripId: friendTrip.id,
+              tripName: friendTrip.name,
+              description: desc,
+              amountPaise: amtPaise,
+              amountRupees: amtRupeesStr,
+              category: cat,
+              paidByMemberId: submitPayload.paidByMemberId || myMember?.id || '',
+              paidByMemberName: myMember?.display_name || 'You',
+              participantMemberIds: submitPayload.participantMemberIds || allParticipantIds,
+              splitAll: true,
+              paymentMode: 'upi',
+            };
+          }
         }
 
         try {
           useNotificationStore.getState().showToast({
             id: `toast_split_${friendTrip.id}`,
             type: 'trip_member_added',
-            title: 'Split Started!',
+            title: expenseAdded ? 'Expense Added!' : 'Split Started!',
             message: amtPaise > 0
-              ? `Split with ${friendObj.name} started with ₹${targetData.amountRupees} for ${targetData.description}.`
+              ? `Split with ${friendObj.name} for ₹${targetData.amountRupees || Math.round(amtPaise / 100)} (${targetData.description || 'Expense'}).`
               : `Split with ${friendObj.name} is active.`,
             timestamp: new Date().toISOString(),
             read: true,
@@ -917,7 +1010,7 @@ export default function VoiceExpenseModal({
           });
         } catch {}
 
-        return { trip: friendTrip, expenseAdded };
+        return { trip: friendTrip, expenseAdded, createdExpense };
       } catch (err) {
         console.warn('[VoiceModal] Start contact split error:', err);
         return null;
@@ -925,7 +1018,7 @@ export default function VoiceExpenseModal({
         setIsExecutingAction(false);
       }
     },
-    [contactsSummary, findOrCreateFriendSplitTrip, executeSubmitExpense]
+    [contactsSummary, findOrCreateFriendSplitTrip, executeSubmitExpense, loadTripDetails, user?.id, currentUserPhone]
   );
 
   // Undo newly added expense with confirmation dialog and toast
@@ -944,6 +1037,10 @@ export default function VoiceExpenseModal({
               const success = await deleteExpense(tripId, expenseId);
               setIsExecutingAction(false);
               if (success) {
+                setRecentExpenses(prev => prev.filter(e => e.id !== expenseId));
+                if (messageId && editingMessageId === messageId) {
+                  setEditingMessageId(null);
+                }
                 if (messageId) {
                   setMessages(prev =>
                     prev.map(m =>
@@ -1185,7 +1282,32 @@ export default function VoiceExpenseModal({
     }
   };
 
-  const handleCardParticipantToggle = (msgId: string, memberId: string) => {
+  const syncConfirmedCardExpense = useCallback(
+    async (msgId: string, updatedExp: NonNullable<CopilotAction['expense']>) => {
+      if (editingMessageId === msgId) return;
+      const expId =
+        (updatedExp as any).expenseId ||
+        recentExpenses.find(e => e.tripId === updatedExp.tripId)?.id;
+      if (expId && updatedExp.tripId) {
+        await executeUpdateExpense({
+          expenseId: expId,
+          tripId: updatedExp.tripId,
+          paidByMemberId: updatedExp.paidByMemberId,
+          amountPaise: updatedExp.amountPaise,
+          amountRupees: updatedExp.amountRupees,
+          description: updatedExp.description,
+          category: updatedExp.category,
+          participantMemberIds: updatedExp.participantMemberIds,
+          splitAll: updatedExp.splitAll,
+          paymentMode: updatedExp.paymentMode,
+        });
+      }
+    },
+    [editingMessageId, recentExpenses, executeUpdateExpense]
+  );
+
+  const handleCardParticipantToggle = async (msgId: string, memberId: string) => {
+    let confirmedUpdated: NonNullable<CopilotAction['expense']> | null = null;
     setMessages(prev =>
       prev.map(m => {
         if (m.id !== msgId || !m.action) return m;
@@ -1207,6 +1329,9 @@ export default function VoiceExpenseModal({
             participantMemberIds: newIds,
             splitAll,
           };
+          if (m.action.status === 'confirmed') {
+            confirmedUpdated = updatedAction.expense;
+          }
         }
         if (updatedAction.updateExpense) {
           const currentIds = [...(updatedAction.updateExpense.participantMemberIds || [])];
@@ -1230,6 +1355,10 @@ export default function VoiceExpenseModal({
       })
     );
 
+    if (confirmedUpdated) {
+      await syncConfirmedCardExpense(msgId, confirmedUpdated);
+    }
+
     if (pendingAction) {
       setPendingAction(prev => {
         if (!prev) return prev;
@@ -1248,7 +1377,8 @@ export default function VoiceExpenseModal({
     }
   };
 
-  const handleCardSplitAllToggle = (msgId: string) => {
+  const handleCardSplitAllToggle = async (msgId: string) => {
+    let confirmedUpdated: NonNullable<CopilotAction['expense']> | null = null;
     setMessages(prev =>
       prev.map(m => {
         if (m.id !== msgId || !m.action) return m;
@@ -1262,6 +1392,9 @@ export default function VoiceExpenseModal({
             participantMemberIds: allIds,
             splitAll: true,
           };
+          if (m.action.status === 'confirmed') {
+            confirmedUpdated = updatedAction.expense;
+          }
         }
         if (updatedAction.updateExpense) {
           updatedAction.updateExpense = {
@@ -1273,9 +1406,13 @@ export default function VoiceExpenseModal({
         return { ...m, action: updatedAction };
       })
     );
+    if (confirmedUpdated) {
+      await syncConfirmedCardExpense(msgId, confirmedUpdated);
+    }
   };
 
-  const handleCard5050Toggle = (msgId: string, otherMemberId?: string) => {
+  const handleCard5050Toggle = async (msgId: string, otherMemberId?: string) => {
+    let confirmedUpdated: NonNullable<CopilotAction['expense']> | null = null;
     setMessages(prev =>
       prev.map(m => {
         if (m.id !== msgId || !m.action) return m;
@@ -1298,6 +1435,9 @@ export default function VoiceExpenseModal({
             participantMemberIds: participants,
             splitAll: false,
           };
+          if (m.action.status === 'confirmed') {
+            confirmedUpdated = updatedAction.expense;
+          }
         }
         if (updatedAction.updateExpense) {
           updatedAction.updateExpense = {
@@ -1309,15 +1449,22 @@ export default function VoiceExpenseModal({
         return { ...m, action: updatedAction };
       })
     );
+    if (confirmedUpdated) {
+      await syncConfirmedCardExpense(msgId, confirmedUpdated);
+    }
   };
 
-  const handleCardCategoryChange = (msgId: string, newCategory: string) => {
+  const handleCardCategoryChange = async (msgId: string, newCategory: string) => {
+    let confirmedUpdated: NonNullable<CopilotAction['expense']> | null = null;
     setMessages(prev =>
       prev.map(m => {
         if (m.id !== msgId || !m.action) return m;
         const updatedAction = { ...m.action };
         if (updatedAction.expense) {
           updatedAction.expense = { ...updatedAction.expense, category: newCategory };
+          if (m.action.status === 'confirmed') {
+            confirmedUpdated = updatedAction.expense;
+          }
         }
         if (updatedAction.updateExpense) {
           updatedAction.updateExpense = { ...updatedAction.updateExpense, category: newCategory };
@@ -1328,15 +1475,22 @@ export default function VoiceExpenseModal({
         return { ...m, action: updatedAction };
       })
     );
+    if (confirmedUpdated) {
+      await syncConfirmedCardExpense(msgId, confirmedUpdated);
+    }
   };
 
-  const handleCardPaymentModeChange = (msgId: string, mode: 'upi' | 'cash' | 'other') => {
+  const handleCardPaymentModeChange = async (msgId: string, mode: 'upi' | 'cash' | 'other') => {
+    let confirmedUpdated: NonNullable<CopilotAction['expense']> | null = null;
     setMessages(prev =>
       prev.map(m => {
         if (m.id !== msgId || !m.action) return m;
         const updatedAction = { ...m.action };
         if (updatedAction.expense) {
           updatedAction.expense = { ...updatedAction.expense, paymentMode: mode };
+          if (m.action.status === 'confirmed') {
+            confirmedUpdated = updatedAction.expense;
+          }
         }
         if (updatedAction.updateExpense) {
           updatedAction.updateExpense = { ...updatedAction.updateExpense, paymentMode: mode };
@@ -1344,6 +1498,159 @@ export default function VoiceExpenseModal({
         return { ...m, action: updatedAction };
       })
     );
+    if (confirmedUpdated) {
+      await syncConfirmedCardExpense(msgId, confirmedUpdated);
+    }
+  };
+
+  const handleSaveInlineEdit = async (msgId: string) => {
+    const msg = messages.find(m => m.id === msgId);
+    const exp = msg?.action?.expense;
+    if (!msg || !exp) return;
+
+    const floatAmt = parseFloat(editAmountText);
+    if (isNaN(floatAmt) || floatAmt <= 0) {
+      Alert.alert('Invalid Amount', 'Please enter a valid expense amount greater than 0.');
+      return;
+    }
+    const cleanDesc = editDescText.trim() || exp.description || 'Expense';
+    const nextAmountPaise = Math.round(floatAmt * 100);
+    const nextAmountRupees = floatAmt % 1 === 0 ? floatAmt.toString() : floatAmt.toFixed(2);
+    const expId =
+      (exp as any).expenseId ||
+      recentExpenses.find(e => e.tripId === exp.tripId)?.id;
+
+    if (!expId || !exp.tripId) {
+      Alert.alert('Cannot Edit', 'Could not locate this expense record to save changes.');
+      return;
+    }
+
+    const ok = await executeUpdateExpense({
+      expenseId: expId,
+      tripId: exp.tripId,
+      tripName: exp.tripName,
+      amountPaise: nextAmountPaise,
+      amountRupees: nextAmountRupees,
+      description: cleanDesc,
+      category: exp.category,
+      paidByMemberId: exp.paidByMemberId,
+      participantMemberIds: exp.participantMemberIds,
+      splitAll: exp.splitAll,
+      paymentMode: exp.paymentMode,
+    });
+
+    if (ok) {
+      setMessages(prev =>
+        prev.map(m =>
+          m.id === msgId && m.action?.expense
+            ? {
+                ...m,
+                action: {
+                  ...m.action,
+                  expense: {
+                    ...m.action.expense,
+                    amountPaise: nextAmountPaise,
+                    amountRupees: nextAmountRupees,
+                    description: cleanDesc,
+                    expenseId: expId,
+                  } as any,
+                },
+              }
+            : m
+        )
+      );
+      setEditingMessageId(null);
+      speakAssistantReply(`Updated ₹${nextAmountRupees} for ${cleanDesc}.`);
+    } else {
+      Alert.alert('Update Failed', 'Could not save your changes. Please try again.');
+    }
+  };
+
+  const handleSelectDisambiguatedContact = async (msgId: string, cand: CopilotContactCandidate) => {
+    if (isExecutingAction) return;
+    const msg = messages.find(m => m.id === msgId);
+    const disambig = msg?.action?.contactDisambiguation;
+    if (!disambig) return;
+
+    setPendingAction(null);
+    const res = await executeStartContactSplit({
+      contactId: cand.id,
+      contactName: cand.name,
+      phoneNumber: cand.phoneNumber,
+      amountRupees: disambig.amountRupees,
+      amountPaise: disambig.amountPaise,
+      description: disambig.description,
+      category: disambig.category,
+    });
+
+    setMessages(prev => {
+      const updated = prev.map(m =>
+        m.id === msgId && m.action
+          ? {
+              ...m,
+              action: {
+                ...m.action,
+                status: 'confirmed' as const,
+                contactDisambiguation: {
+                  ...disambig,
+                  selectedName: cand.name,
+                } as any,
+              },
+            }
+          : m
+      );
+
+      if (res?.createdExpense) {
+        const ce = res.createdExpense;
+        return [
+          ...updated,
+          {
+            id: generateUUID(),
+            role: 'assistant',
+            content: `Added ₹${ce.amountRupees} for ${ce.description} to ${ce.tripName}.`,
+            action: {
+              type: 'ADD_EXPENSE',
+              status: 'confirmed',
+              expense: ce as any,
+            },
+            timestamp: new Date().toISOString(),
+          },
+        ];
+      }
+
+      if (res?.trip) {
+        return [
+          ...updated,
+          {
+            id: generateUUID(),
+            role: 'assistant',
+            content: `Split started with ${cand.name}.`,
+            action: {
+              type: 'START_CONTACT_SPLIT',
+              status: 'confirmed',
+              contactSplit: {
+                contactId: cand.id,
+                contactName: cand.name,
+                phoneNumber: cand.phoneNumber,
+                amountRupees: disambig.amountRupees || '0',
+                amountPaise: disambig.amountPaise || 0,
+                description: disambig.description || 'Split',
+                category: disambig.category || 'General',
+                tripId: res.trip.id,
+              } as any,
+            },
+            timestamp: new Date().toISOString(),
+          },
+        ];
+      }
+      return updated;
+    });
+
+    if (res?.createdExpense) {
+      speakAssistantReply(`Added ₹${res.createdExpense.amountRupees} for ${res.createdExpense.description} with ${cand.name}.`);
+    } else if (res?.trip) {
+      speakAssistantReply(`Started split with ${cand.name}.`);
+    }
   };
 
   const handleCardTripChange = (msgId: string, newTripId: string) => {
@@ -1643,7 +1950,41 @@ export default function VoiceExpenseModal({
               await executeDeleteExpense(result.action.deleteExpense);
             } else if (result.action.type === 'START_CONTACT_SPLIT' && result.action.contactSplit) {
               setPendingAction(null);
-              await executeStartContactSplit(result.action.contactSplit);
+              const splitRes = await executeStartContactSplit(result.action.contactSplit);
+              if (splitRes?.createdExpense) {
+                const ce = splitRes.createdExpense;
+                setMessages(prev =>
+                  prev.map(m =>
+                    m.id === assistantMsg.id
+                      ? {
+                          ...m,
+                          action: {
+                            type: 'ADD_EXPENSE',
+                            status: 'confirmed',
+                            expense: ce as any,
+                          },
+                        }
+                      : m
+                  )
+                );
+              } else if (splitRes?.trip) {
+                setMessages(prev =>
+                  prev.map(m =>
+                    m.id === assistantMsg.id && m.action?.contactSplit
+                      ? {
+                          ...m,
+                          action: {
+                            ...m.action,
+                            contactSplit: {
+                              ...m.action.contactSplit,
+                              tripId: splitRes.trip.id,
+                            } as any,
+                          },
+                        }
+                      : m
+                  )
+                );
+              }
             } else if (result.action.type === 'MOVE_EXPENSE' && result.action.moveExpense) {
               setPendingAction(null);
               await executeMoveExpense(result.action.moveExpense);
@@ -1669,8 +2010,13 @@ export default function VoiceExpenseModal({
                 console.warn('Voice settle error:', e);
               }
             }
-          } else if (result.action.status === 'pending_confirmation') {
-            setPendingAction(result.action);
+          } else if (
+            result.action.status === 'pending_confirmation' ||
+            result.action.status === 'needs_clarification'
+          ) {
+            if (result.action.type === 'CHOOSE_CONTACT' || result.action.status === 'pending_confirmation') {
+              setPendingAction(result.action);
+            }
           } else if (result.action.type === 'NAVIGATE' && result.action.navigation?.screen) {
             const screen = result.action.navigation.screen;
             setTimeout(() => {
@@ -2184,6 +2530,8 @@ export default function VoiceExpenseModal({
                         const perPersonRupees = Math.round(perPersonPaise / 100).toString();
                         const isPending = item.action.status === 'pending_confirmation';
                         const isConfirmed = item.action.status === 'confirmed';
+                        const isUndone = Boolean((item.action as any)?.undone || (item.action.status as any) === 'cancelled');
+                        const isEditingThisCard = editingMessageId === item.id;
                         const availableCategories = ['Food', 'Stay', 'Fuel', 'Tickets', 'Groceries', 'General'];
 
                         return (
@@ -2191,34 +2539,109 @@ export default function VoiceExpenseModal({
                             style={[
                               styles.actionCard,
                               {
-                                borderColor: isConfirmed ? '#10B981' : colors.primary,
+                                borderColor: isUndone
+                                  ? colors.border
+                                  : isConfirmed
+                                  ? '#10B981'
+                                  : colors.primary,
                                 backgroundColor: isDark ? colors.background : '#FFFFFF',
+                                opacity: isUndone ? 0.72 : 1,
                               },
                             ]}
                           >
                             {/* Card Header */}
                             <View style={styles.actionCardHeader}>
                               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                                <View style={[styles.titleIconBadge, { backgroundColor: isConfirmed ? 'rgba(16, 185, 129, 0.15)' : colors.primaryLight }]}>
-                                  <Ionicons name={isConfirmed ? 'checkmark-circle' : 'receipt-outline'} size={14} color={isConfirmed ? '#10B981' : colors.primary} />
+                                <View
+                                  style={[
+                                    styles.titleIconBadge,
+                                    {
+                                      backgroundColor: isUndone
+                                        ? colors.inputBackground
+                                        : isConfirmed
+                                        ? 'rgba(16, 185, 129, 0.15)'
+                                        : colors.primaryLight,
+                                    },
+                                  ]}
+                                >
+                                  <Ionicons
+                                    name={
+                                      isUndone
+                                        ? 'close-circle-outline'
+                                        : isConfirmed
+                                        ? 'checkmark-circle'
+                                        : 'receipt-outline'
+                                    }
+                                    size={14}
+                                    color={isUndone ? colors.textMuted : isConfirmed ? '#10B981' : colors.primary}
+                                  />
                                 </View>
-                                <Text style={[styles.actionCardTitle, { color: isConfirmed ? '#10B981' : colors.primary }]}>
-                                  {isConfirmed ? 'Added Expense' : 'Confirm Expense'}
+                                <Text
+                                  style={[
+                                    styles.actionCardTitle,
+                                    { color: isUndone ? colors.textMuted : isConfirmed ? '#10B981' : colors.primary },
+                                  ]}
+                                >
+                                  {isUndone
+                                    ? 'Removed Expense'
+                                    : isEditingThisCard
+                                    ? 'Editing Expense'
+                                    : isConfirmed
+                                    ? 'Added Expense'
+                                    : 'Confirm Expense'}
                                 </Text>
                               </View>
                               <Text
-                                style={[styles.actionCardAmount, { color: isConfirmed ? '#10B981' : colors.primary }]}
+                                style={[
+                                  styles.actionCardAmount,
+                                  {
+                                    color: isUndone ? colors.textMuted : isConfirmed ? '#10B981' : colors.primary,
+                                    textDecorationLine: isUndone ? 'line-through' : 'none',
+                                  },
+                                ]}
                                 numberOfLines={1}
                                 adjustsFontSizeToFit={true}
                                 minimumFontScale={0.72}
                               >
-                                ₹{exp.amountRupees}
+                                ₹{isEditingThisCard ? editAmountText || exp.amountRupees : exp.amountRupees}
                               </Text>
                             </View>
 
-                            <Text style={[styles.actionCardDesc, { color: colors.text }]}>
-                              {exp.description}
-                            </Text>
+                            {isEditingThisCard ? (
+                              <View style={[styles.inlineEditBox, { borderColor: colors.border, backgroundColor: isDark ? colors.card : '#F8FAFC' }]}>
+                                <View style={styles.inlineEditField}>
+                                  <Text style={[styles.inlineEditLabel, { color: colors.textSecondary }]}>Amount (₹)</Text>
+                                  <TextInput
+                                    style={[
+                                      styles.inlineEditInput,
+                                      { backgroundColor: isDark ? colors.background : '#FFFFFF', borderColor: colors.border, color: colors.text },
+                                    ]}
+                                    value={editAmountText}
+                                    onChangeText={setEditAmountText}
+                                    keyboardType="numeric"
+                                    placeholder="0"
+                                    placeholderTextColor={colors.textMuted}
+                                  />
+                                </View>
+                                <View style={styles.inlineEditField}>
+                                  <Text style={[styles.inlineEditLabel, { color: colors.textSecondary }]}>Description</Text>
+                                  <TextInput
+                                    style={[
+                                      styles.inlineEditInput,
+                                      { backgroundColor: isDark ? colors.background : '#FFFFFF', borderColor: colors.border, color: colors.text },
+                                    ]}
+                                    value={editDescText}
+                                    onChangeText={setEditDescText}
+                                    placeholder="What was this for?"
+                                    placeholderTextColor={colors.textMuted}
+                                  />
+                                </View>
+                              </View>
+                            ) : (
+                              <Text style={[styles.actionCardDesc, { color: colors.text }]}>
+                                {exp.description}
+                              </Text>
+                            )}
 
                             {/* Section 1: Who Paid? (Interactive Payer Selection) */}
                             <View style={styles.cardSectionBlock}>
@@ -2576,6 +2999,40 @@ export default function VoiceExpenseModal({
                                   <Text style={styles.cancelBtnText}>Cancel</Text>
                                 </TouchableOpacity>
                               </View>
+                            ) : isUndone ? (
+                              <View style={[styles.confirmedBadgeRow, { backgroundColor: isDark ? colors.card : '#F1F5F9' }]}>
+                                <Ionicons name="arrow-undo" size={14} color={colors.textMuted} />
+                                <Text style={[styles.confirmedBadgeText, { color: colors.textMuted }]}>
+                                  Undone · Removed from {exp.tripName || 'Trip'}
+                                </Text>
+                              </View>
+                            ) : isEditingThisCard ? (
+                              <View style={styles.actionCardButtonsRow}>
+                                <TouchableOpacity
+                                  style={[styles.confirmBtn, { backgroundColor: '#10B981' }]}
+                                  onPress={() => handleSaveInlineEdit(item.id)}
+                                  activeOpacity={0.8}
+                                  disabled={isExecutingAction}
+                                >
+                                  {isExecutingAction ? (
+                                    <ActivityIndicator size="small" color="#FFFFFF" />
+                                  ) : (
+                                    <>
+                                      <Ionicons name="checkmark" size={15} color="#FFFFFF" />
+                                      <Text style={styles.confirmBtnText}>Save Changes</Text>
+                                    </>
+                                  )}
+                                </TouchableOpacity>
+
+                                <TouchableOpacity
+                                  style={[styles.cancelBtn, { borderColor: colors.border }]}
+                                  onPress={() => setEditingMessageId(null)}
+                                  activeOpacity={0.8}
+                                  disabled={isExecutingAction}
+                                >
+                                  <Text style={[styles.cancelBtnText, { color: colors.textSecondary }]}>Cancel</Text>
+                                </TouchableOpacity>
+                              </View>
                             ) : (
                               <View style={styles.confirmedCardFooter}>
                                 <View style={styles.confirmedBadgeRow}>
@@ -2618,14 +3075,12 @@ export default function VoiceExpenseModal({
                                   <TouchableOpacity
                                     style={[styles.confirmedActionBtn, { borderColor: colors.border }]}
                                     onPress={() => {
-                                      const tId = exp.tripId;
-                                      const eId =
-                                        (exp as any)?.expenseId ||
-                                        recentExpenses.find(e => e.tripId === tId)?.id;
-                                      if (tId && eId) {
-                                        handleModalClose();
-                                        router.push(`/trip/${tId}/expense/${eId}` as any);
-                                      }
+                                      setEditingMessageId(item.id);
+                                      setEditAmountText(
+                                        exp.amountRupees ||
+                                          (exp.amountPaise ? Math.round(exp.amountPaise / 100).toString() : '')
+                                      );
+                                      setEditDescText(exp.description || '');
                                     }}
                                     activeOpacity={0.8}
                                     disabled={isExecutingAction}
@@ -3591,8 +4046,11 @@ export default function VoiceExpenseModal({
                             <TouchableOpacity
                               style={[styles.openSplitBtn, { backgroundColor: colors.primary }]}
                               onPress={async () => {
-                                const splitPayload = item.action?.contactSplit;
-                                if (splitPayload) {
+                                const splitPayload = item.action?.contactSplit as any;
+                                if (splitPayload?.tripId) {
+                                  handleModalClose();
+                                  router.push(`/trip/${splitPayload.tripId}` as any);
+                                } else if (splitPayload) {
                                   const res = await executeStartContactSplit(splitPayload);
                                   if (res?.trip) {
                                     handleModalClose();
@@ -3607,6 +4065,104 @@ export default function VoiceExpenseModal({
                           </View>
                         )}
                       </View>
+                    )}
+
+                    {/* 6b. CHOOSE_CONTACT Ambiguous Contact Selection Card */}
+                    {isAssistant && item.action?.type === 'CHOOSE_CONTACT' && item.action.contactDisambiguation && (
+                      (() => {
+                        const disambig = item.action.contactDisambiguation as any;
+                        const isResolved = item.action.status === 'confirmed';
+                        return (
+                          <View
+                            style={[
+                              styles.actionCard,
+                              {
+                                borderColor: isResolved ? '#10B981' : colors.primary,
+                                backgroundColor: isDark ? colors.background : '#FFFFFF',
+                              },
+                            ]}
+                          >
+                            <View style={styles.actionCardHeader}>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                <View style={[styles.titleIconBadge, { backgroundColor: colors.primaryLight }]}>
+                                  <Ionicons name="people-outline" size={14} color={colors.primary} />
+                                </View>
+                                <Text style={[styles.actionCardTitle, { color: colors.primary }]}>
+                                  Select Contact ({disambig.query})
+                                </Text>
+                              </View>
+                              {Boolean(disambig.amountRupees && Number(disambig.amountRupees) > 0) && (
+                                <Text
+                                  style={[styles.actionCardAmount, { color: colors.primary }]}
+                                  numberOfLines={1}
+                                  adjustsFontSizeToFit
+                                  minimumFontScale={0.72}
+                                >
+                                  ₹{disambig.amountRupees}
+                                </Text>
+                              )}
+                            </View>
+
+                            <View style={styles.contactChoiceList}>
+                              {(disambig.candidates || []).map((cand: CopilotContactCandidate, cIdx: number) => {
+                                const isChosen = isResolved && disambig.selectedName === cand.name;
+                                return (
+                                  <TouchableOpacity
+                                    key={`${cand.id}_${cIdx}`}
+                                    style={[
+                                      styles.contactChoiceRow,
+                                      {
+                                        backgroundColor: isChosen
+                                          ? 'rgba(16, 185, 129, 0.14)'
+                                          : isDark
+                                          ? colors.card
+                                          : '#F8FAFC',
+                                        borderColor: isChosen ? '#10B981' : colors.border,
+                                      },
+                                    ]}
+                                    onPress={() => handleSelectDisambiguatedContact(item.id, cand)}
+                                    disabled={isResolved || isExecutingAction}
+                                    activeOpacity={0.75}
+                                  >
+                                    <View style={[styles.contactChoiceAvatar, { backgroundColor: colors.primaryLight }]}>
+                                      <Text style={[styles.contactChoiceAvatarText, { color: colors.primary }]}>
+                                        {cand.name.charAt(0).toUpperCase()}
+                                      </Text>
+                                    </View>
+                                    <View style={{ flex: 1 }}>
+                                      <Text style={[styles.contactChoiceName, { color: colors.text }]} numberOfLines={1}>
+                                        {cand.name}
+                                      </Text>
+                                      <Text style={[styles.contactChoiceSub, { color: colors.textSecondary }]} numberOfLines={1}>
+                                        {cand.phoneNumber || (cand.hasExistingSplit ? 'Existing 1-on-1 split' : 'Contact')}
+                                      </Text>
+                                    </View>
+                                    <View
+                                      style={[
+                                        styles.contactChoiceBadge,
+                                        {
+                                          backgroundColor: cand.hasExistingSplit
+                                            ? 'rgba(16, 185, 129, 0.15)'
+                                            : colors.primaryLight,
+                                        },
+                                      ]}
+                                    >
+                                      <Text
+                                        style={[
+                                          styles.contactChoiceBadgeText,
+                                          { color: cand.hasExistingSplit ? '#10B981' : colors.primary },
+                                        ]}
+                                      >
+                                        {isChosen ? 'Selected' : cand.hasExistingSplit ? 'Existing' : 'Select'}
+                                      </Text>
+                                    </View>
+                                  </TouchableOpacity>
+                                );
+                              })}
+                            </View>
+                          </View>
+                        );
+                      })()
                     )}
 
                     {/* 7. Navigation Action Card */}
@@ -4487,5 +5043,67 @@ const styles = StyleSheet.create({
   balancesEmptyText: {
     fontSize: scaleFont(12),
     fontWeight: '600',
+  },
+  inlineEditBox: {
+    marginTop: 8,
+    padding: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    gap: 8,
+  },
+  inlineEditField: {
+    gap: 4,
+  },
+  inlineEditLabel: {
+    fontSize: scaleFont(11),
+    fontWeight: '600',
+  },
+  inlineEditInput: {
+    height: 36,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    fontSize: scaleFont(13),
+    fontWeight: '600',
+  },
+  contactChoiceList: {
+    marginTop: 8,
+    gap: 6,
+  },
+  contactChoiceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  contactChoiceAvatar: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  contactChoiceAvatarText: {
+    fontSize: scaleFont(13),
+    fontWeight: '800',
+  },
+  contactChoiceName: {
+    fontSize: scaleFont(13),
+    fontWeight: '700',
+  },
+  contactChoiceSub: {
+    fontSize: scaleFont(11),
+  },
+  contactChoiceBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  contactChoiceBadgeText: {
+    fontSize: scaleFont(10),
+    fontWeight: '700',
   },
 });
