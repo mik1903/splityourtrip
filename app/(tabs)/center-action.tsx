@@ -1,7 +1,2 @@
-import React from 'react';
-import { View } from 'react-native';
-
-// Dummy screen for center tab action; tab press is intercepted to open expense modal
-export default function CenterActionScreen() {
-  return <View style={{ flex: 1 }} />;
-}
+// A direct link bypasses the tab press handler. Use the same expense chooser.
+export { default } from '../modal';

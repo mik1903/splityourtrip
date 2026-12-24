@@ -1,3 +1,4 @@
+import PrivateImage from '../../src/components/PrivateImage';
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   View,
@@ -23,17 +24,14 @@ import { useTheme } from '../../src/theme/useThemeStore';
 import { useResponsive } from '../../src/theme/responsive';
 import {
   useTripStore,
-  computeBalances,
-  normalizeExpensesForTrip,
-  findMyMember,
   normalizePhone,
-  getUserTripsStorageKey,
 } from '../../src/features/trips/useTripStore';
 import { useContactsStore } from '../../src/features/contacts/useContactsStore';
 import { useAuthStore } from '../../src/features/auth/useAuthStore';
-import { AppStorage } from '../../src/lib/storage';
-import { Trip, TripMember, TripBalanceRow } from '../../src/types/database';
-import { formatCurrencyAmount, getUserCurrencyPreference } from '../../src/services/currency';
+import { useExpenseSnapshot } from '../../src/services/useExpenseSnapshot';
+import { analyzeTripExpenses, AnalyzedExpenseItem, resolveExpenseViewer } from '../../src/services/expenseAggregator';
+import { Trip } from '../../src/types/database';
+import { formatCurrencyAmount } from '../../src/services/currency';
 import AnalyserSkeleton from '../../src/components/AnalyserSkeleton';
 import { DraggableBottomSheet } from '../../src/components/DraggableBottomSheet';
 import SpendingLineChart from '../../src/components/SpendingLineChart';
@@ -68,32 +66,6 @@ type PaymentFilter = 'all' | 'upi' | 'cash' | 'other';
 type PayerFilter = 'all' | 'me' | 'others';
 type ViewMode = 'all' | 'daily' | 'categories' | 'transactions';
 
-interface TripCachedAnalytics {
-  members: TripMember[];
-  expenses: any[];
-  balances: TripBalanceRow[];
-}
-
-interface AnalyzedExpenseItem {
-  id: string;
-  trip_id: string;
-  trip_name: string;
-  amount: number;
-  description: string;
-  category: string;
-  payment_mode: string;
-  dateStr: string;
-  dateObj: Date;
-  paid_by: string;
-  payerName: string;
-  isMyExpense: boolean;
-  currency: string;
-  mySharePaise: number;
-  splits?: any[];
-  involvedMemberKeys?: string[];
-  involvedMemberNames?: string[];
-}
-
 export interface PersonFilterItem {
   id: string;
   name: string;
@@ -115,10 +87,6 @@ interface DailySpendGroup {
   expenses: AnalyzedExpenseItem[];
 }
 
-// Persistent in-memory cache to guarantee zero-delay instant rendering on tab switch
-let inMemoryAnalyserCache: Record<string, TripCachedAnalytics> | null = null;
-let isPrefetchingAnalytics = false;
-
 export default function AnalyserScreen() {
   const router = useRouter();
   const { colors, isDark } = useTheme();
@@ -126,36 +94,13 @@ export default function AnalyserScreen() {
   const { user, profile } = useAuthStore();
   const currentUserPhone =
     profile?.phone_number || (user as any)?.phone || (user as any)?.user_metadata?.phone_number;
-  const { trips, expenses, members, initTrips, tripDetailsRevision } = useTripStore();
+  const { trips } = useTripStore();
   const contacts = useContactsStore(s => s.contacts);
-  const fetchFriendsSummary = useContactsStore(s => s.fetchFriendsSummary);
+  const { data: allTripsData, loading: loadingAnalytics, notice, userCurrency, refreshing, onRefresh } = useExpenseSnapshot();
 
   // Primary filters
   const [selectedTripFilter, setSelectedTripFilter] = useState<string>('all');
   const [selectedPersonFilter, setSelectedPersonFilter] = useState<string>('all');
-  const [userCurrency, setUserCurrency] = useState('INR');
-  const [refreshing, setRefreshing] = useState(false);
-  const [allTripsData, setAllTripsData] = useState<Record<string, TripCachedAnalytics>>(() => inMemoryAnalyserCache || {});
-  const [loadingAnalytics, setLoadingAnalytics] = useState<boolean>(() => !inMemoryAnalyserCache || Object.keys(inMemoryAnalyserCache).length === 0);
-
-  // Instant local cache hydration on initial mount
-  useEffect(() => {
-    if (!inMemoryAnalyserCache || Object.keys(inMemoryAnalyserCache).length === 0) {
-      AppStorage.getItem('@splityourtrip_analyser_cached_master').then(raw => {
-        if (raw) {
-          try {
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
-              inMemoryAnalyserCache = parsed;
-              setAllTripsData(prev => Object.keys(prev).length === 0 ? parsed : prev);
-              setLoadingAnalytics(false);
-            }
-          } catch {}
-        }
-      });
-    }
-  }, []);
-
   // Search & Filter & Sort state ("filter search short")
   const [searchQuery, setSearchQuery] = useState('');
   const [appliedExpenseSearch, setAppliedExpenseSearch] = useState('');
@@ -186,118 +131,11 @@ export default function AnalyserScreen() {
   const [openingTripId, setOpeningTripId] = useState<string | null>(null);
   const navLockRef = React.useRef(false);
 
-  const loadAllTripsAnalytics = useCallback(async () => {
-    try {
-      let currentTrips = useTripStore.getState().trips;
-      if (!currentTrips || currentTrips.length === 0) {
-        const authUser = useAuthStore.getState().user;
-        const storageKey = getUserTripsStorageKey(authUser?.id);
-        try {
-          const raw = await AppStorage.getItem(storageKey);
-          if (raw) {
-            const parsed = JSON.parse(raw);
-            if (Array.isArray(parsed) && parsed.length > 0) {
-              currentTrips = parsed;
-            }
-          }
-        } catch {}
-      }
-
-      if (!currentTrips || currentTrips.length === 0) {
-        setLoadingAnalytics(false);
-        return;
-      }
-
-      // Fast parallel fetch across all trips
-      const rawDetailsArray = await Promise.all(
-        currentTrips.map(t =>
-          AppStorage.getItem(`@splityourtrip_local_details_${t.id}`).catch(() => null)
-        )
-      );
-
-      const result: Record<string, TripCachedAnalytics> = {};
-      let hasMissingDetails = false;
-
-      currentTrips.forEach((t, index) => {
-        const raw = rawDetailsArray[index];
-        let tMembers: TripMember[] = [];
-        let tExpenses: any[] = [];
-
-        if (raw) {
-          try {
-            const parsed = JSON.parse(raw);
-            tMembers = Array.isArray(parsed.members) ? parsed.members : [];
-            tExpenses = Array.isArray(parsed.expenses) ? parsed.expenses : [];
-          } catch {}
-        }
-
-        if (!raw || tExpenses.length === 0) {
-          hasMissingDetails = true;
-        }
-
-        const storeExpenses = useTripStore.getState().expenses.filter(e => e.trip_id === t.id);
-        const storeMembers = useTripStore.getState().members.filter(m => m.trip_id === t.id);
-
-        if (storeExpenses.length > 0) {
-          const map = new Map<string, any>();
-          tExpenses.forEach(e => { if (e?.id) map.set(e.id, e); });
-          storeExpenses.forEach(e => { if (e?.id) map.set(e.id, e); });
-          tExpenses = Array.from(map.values());
-        }
-        if (storeMembers.length > 0) {
-          const mMap = new Map<string, TripMember>();
-          tMembers.forEach(m => { if (m?.id) mMap.set(m.id, m); });
-          storeMembers.forEach(m => { if (m?.id) mMap.set(m.id, m); });
-          tMembers = Array.from(mMap.values());
-        }
-
-        const normalizedExps = normalizeExpensesForTrip(tExpenses, tMembers);
-        const tBalances = computeBalances(t.id, tMembers, normalizedExps);
-
-        result[t.id] = {
-          members: tMembers,
-          expenses: normalizedExps,
-          balances: tBalances,
-        };
-      });
-
-      inMemoryAnalyserCache = result;
-      setAllTripsData(result);
-      AppStorage.setItem('@splityourtrip_analyser_cached_master', JSON.stringify(result)).catch(() => {});
-
-      // Background cloud sync: fetch fresh details from Supabase if missing or on fresh load
-      if (!isPrefetchingAnalytics && currentTrips.length > 0) {
-        isPrefetchingAnalytics = true;
-        useTripStore.getState().prefetchAllTripDetails(currentTrips.map(t => t.id))
-          .catch(() => {})
-          .finally(() => {
-            isPrefetchingAnalytics = false;
-          });
-      }
-    } finally {
-      setLoadingAnalytics(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    getUserCurrencyPreference().then(c => setUserCurrency(c));
-    loadAllTripsAnalytics();
-    if (user?.id) {
-      fetchFriendsSummary(user.id);
-    }
-  }, [trips, expenses, members, user?.id, tripDetailsRevision, loadAllTripsAnalytics, fetchFriendsSummary]);
-
   useFocusEffect(
     useCallback(() => {
       navLockRef.current = false;
       setOpeningTripId(null);
-      // Run immediately with zero delay
-      loadAllTripsAnalytics();
-      getUserCurrencyPreference().then(c => setUserCurrency(c));
-      if (user?.id) {
-        fetchFriendsSummary(user.id);
-      }
-    }, [user?.id, loadAllTripsAnalytics, fetchFriendsSummary])
+    }, [])
   );
 
   const handleOpenTrip = async (tripId: string, closeModalFirst = false) => {
@@ -321,16 +159,6 @@ export default function AnalyserScreen() {
 
   const handleOpenExpense = (tripId: string, expenseId: string) => {
     router.push(`/trip/${tripId}/expense/${expenseId}`);
-  };
-
-  const onRefresh = async () => {
-    setRefreshing(true);
-    await initTrips();
-    await loadAllTripsAnalytics();
-    if (user?.id) {
-      await fetchFriendsSummary(user.id);
-    }
-    setRefreshing(false);
   };
 
   // Unique Group Trips ONLY (excludes 1-on-1 friend splits)
@@ -425,84 +253,9 @@ export default function AnalyserScreen() {
       const data = allTripsData[t.id];
       if (!data) continue;
 
-      const myMember = findMyMember(data.members || [], user?.id, currentUserPhone) || (data.members && data.members[0]);
-
-      for (const exp of data.expenses || []) {
-        const rawDate = exp.date || exp.expense_date || exp.created_at || new Date().toISOString();
-        const dObj = new Date(rawDate);
-        const validDateObj = isNaN(dObj.getTime()) ? new Date() : dObj;
-
-        const pMember = (data.members || []).find(
-          m => m.id === exp.paid_by || (m.profile_id && m.profile_id === exp.paid_by)
-        );
-        const payerName = exp.payerName || pMember?.display_name || 'Member';
-        const isMyExpense = Boolean(
-          myMember &&
-            (exp.paid_by === myMember.id ||
-              (myMember.profile_id && exp.paid_by === myMember.profile_id))
-        );
-
-        let mySharePaise = 0;
-        if (Array.isArray(exp.splits) && exp.splits.length > 0) {
-          const mySplit = exp.splits.find(
-            (s: any) =>
-              (myMember && s.member_id === myMember.id) ||
-              (myMember?.profile_id && s.profile_id === myMember.profile_id)
-          );
-          if (mySplit) {
-            mySharePaise = Number(mySplit.amount || mySplit.share_amount || 0);
-          }
-        } else if (data.members.length > 0) {
-          mySharePaise = Math.round((Number(exp.amount) || 0) / data.members.length);
-        }
-
-        // Collect member IDs, phones, and display names involved in this expense
-        const involvedMemberKeys = new Set<string>();
-        const involvedMemberNames = new Set<string>();
-
-        if (exp.paid_by) involvedMemberKeys.add(exp.paid_by);
-        if (pMember?.profile_id) involvedMemberKeys.add(pMember.profile_id);
-        if (pMember?.phone_number) involvedMemberKeys.add(normalizePhone(pMember.phone_number));
-        if (payerName) involvedMemberNames.add(payerName.toLowerCase());
-        if (isMyExpense) {
-          involvedMemberKeys.add('__current_user__');
-          involvedMemberNames.add('you');
-        }
-
-        if (Array.isArray(exp.splits)) {
-          for (const s of exp.splits) {
-            if (s.member_id) involvedMemberKeys.add(s.member_id);
-            if (s.profile_id) involvedMemberKeys.add(s.profile_id);
-            const sm = data.members.find(m => m.id === s.member_id || (m.profile_id && m.profile_id === s.profile_id));
-            if (sm?.display_name) involvedMemberNames.add(sm.display_name.toLowerCase());
-            if (sm?.phone_number) involvedMemberKeys.add(normalizePhone(sm.phone_number));
-            if (myMember && (s.member_id === myMember.id || (myMember.profile_id && s.profile_id === myMember.profile_id))) {
-              involvedMemberKeys.add('__current_user__');
-              involvedMemberNames.add('you');
-            }
-          }
-        }
-
-        items.push({
-          id: exp.id || `${t.id}-${Math.random()}`,
-          trip_id: t.id,
-          trip_name: t.name,
-          amount: Number(exp.amount) || 0,
-          description: exp.description || 'Expense',
-          category: exp.category || 'General',
-          payment_mode: exp.payment_mode || 'other',
-          dateStr: rawDate,
-          dateObj: validDateObj,
-          paid_by: exp.paid_by,
-          payerName,
-          isMyExpense,
-          currency: t.currency || userCurrency,
-          mySharePaise,
-          splits: exp.splits || [],
-          involvedMemberKeys: Array.from(involvedMemberKeys),
-          involvedMemberNames: Array.from(involvedMemberNames),
-        });
-      }
+      items.push(...analyzeTripExpenses(
+        t, data.members, data.expenses, user?.id, currentUserPhone, userCurrency
+      ));
     }
 
     return items;
@@ -522,16 +275,10 @@ export default function AnalyserScreen() {
       const data = allTripsData[t.id];
       if (!data) continue;
 
-      const myMember = findMyMember(data.members || [], user?.id, currentUserPhone);
+      const myMember = resolveExpenseViewer(data.members || [], user?.id, currentUserPhone);
 
       for (const m of data.members || []) {
-        const isCurrent = Boolean(
-          (myMember && m.id === myMember.id) ||
-            (currentUserId && (m.profile_id === currentUserId || m.user_id === currentUserId)) ||
-            (currentUserPhone &&
-              m.phone_number &&
-              normalizePhone(currentUserPhone) === normalizePhone(m.phone_number))
-        );
+        const isCurrent = myMember?.id === m.id;
 
         const key = isCurrent
           ? '__current_user__'
@@ -775,6 +522,7 @@ export default function AnalyserScreen() {
     // 6. Who paid filter
     if (selectedPayerFilter !== 'all') {
       result = result.filter(exp => {
+        if (exp.mySharePaise === null) return false;
         if (selectedPayerFilter === 'me') {
           return exp.isMyExpense;
         }
@@ -858,7 +606,7 @@ export default function AnalyserScreen() {
       }
 
       // Calculate Paid & Share based on active person filter
-      if (isCustomPerson && targetPerson) {
+      if (!exp.allocationIssue && isCustomPerson && targetPerson) {
         const isPayer =
           exp.paid_by === targetPerson.id ||
           exp.payerName.toLowerCase() === targetPerson.name.toLowerCase();
@@ -895,7 +643,7 @@ export default function AnalyserScreen() {
         if (exp.isMyExpense) {
           yourPaidPaise += exp.amount;
         }
-        yourSharePaise += exp.mySharePaise;
+        yourSharePaise += exp.mySharePaise ?? 0;
       }
 
       const cat = categoryTotals[exp.category] ? exp.category : 'General';
@@ -917,6 +665,9 @@ export default function AnalyserScreen() {
       }))
       .sort((a, b) => b.amount - a.amount);
 
+    const unresolved = filteredAndSortedExpenses.filter(exp =>
+      exp.allocationIssue || (!isCustomPerson && exp.mySharePaise === null)
+    ).length;
     const paidLabel =
       isCustomPerson && targetPerson ? 'Paid' : 'You Paid';
     const shareLabel =
@@ -924,8 +675,9 @@ export default function AnalyserScreen() {
 
     return {
       totalPaise,
-      yourPaidPaise,
-      yourSharePaise,
+      unresolved,
+      yourPaidPaise: unresolved && unresolved === totalExpenseCount ? null : yourPaidPaise,
+      yourSharePaise: unresolved && unresolved === totalExpenseCount ? null : yourSharePaise,
       paidLabel,
       shareLabel,
       count: totalExpenseCount,
@@ -1150,8 +902,9 @@ export default function AnalyserScreen() {
         selectedPersonFilter !== 'all'
           ? availablePeople.find(p => p.id === selectedPersonFilter)?.name || 'Member'
           : null;
-      message += `👤 ${pPaidName ? `${pPaidName} Paid` : 'You Paid'}: ${formatCurrencyAmount(analytics.yourPaidPaise, userCurrency)}\n`;
-      message += `🤝 ${pPaidName ? `${pPaidName}'s Share` : 'Your Share'}: ${formatCurrencyAmount(analytics.yourSharePaise, userCurrency)}\n`;
+      message += `👤 ${pPaidName ? `${pPaidName} Paid` : 'You Paid'}: ${analytics.yourPaidPaise === null ? '—' : formatCurrencyAmount(analytics.yourPaidPaise, userCurrency)}\n`;
+      message += `🤝 ${pPaidName ? `${pPaidName}'s Share` : 'Your Share'}: ${analytics.yourSharePaise === null ? '—' : formatCurrencyAmount(analytics.yourSharePaise, userCurrency)}\n`;
+      if (analytics.unresolved) message += 'Personal totals exclude unconfirmed bills or memberships.\n';
       message += `🧾 Total Expenses: ${analytics.count}\n`;
       if (dailySpendingData.activeDaysCount > 0) {
         message += `📅 Daily Average: ${formatCurrencyAmount(dailySpendingData.dailyAveragePaise, userCurrency)}/day\n`;
@@ -1205,6 +958,13 @@ export default function AnalyserScreen() {
         />
       }
     >
+      {notice ? (
+        <TouchableOpacity accessibilityRole="button" onPress={onRefresh} disabled={refreshing}>
+          <Text accessibilityLiveRegion="polite" style={{ color: colors.textSecondary, fontSize: sf(13), paddingVertical: 8 }}>
+            {notice}
+          </Text>
+        </TouchableOpacity>
+      ) : null}
       {/* 1. TOP SEARCH, FILTER & SORT BAR */}
       <View style={styles.controlsRow}>
         <View
@@ -1340,7 +1100,7 @@ export default function AnalyserScreen() {
                     }}
                   >
                     {p.avatarUrl ? (
-                      <Image source={{ uri: p.avatarUrl }} style={styles.suggestionAvatarImg} />
+                      <PrivateImage source={{ uri: p.avatarUrl }} style={styles.suggestionAvatarImg} />
                     ) : (
                       <View
                         style={[
@@ -1716,6 +1476,13 @@ export default function AnalyserScreen() {
           {formatCurrencyAmount(analytics.totalPaise, userCurrency)}
         </Text>
 
+        {analytics.unresolved > 0 && (
+          <Text style={{ color: colors.textSecondary, fontSize: sf(12), marginBottom: 8 }}>
+            {analytics.unresolved === analytics.count
+              ? 'Personal totals unavailable until bill details and membership are confirmed.'
+              : 'Personal totals exclude unconfirmed bills or memberships.'}
+          </Text>
+        )}
         {/* 4-Stat Hero Matrix (2x2 on <360, 4-col on >=360) */}
         {width < 360 ? (
           <View style={styles.heroSubGrid}>
@@ -1730,7 +1497,7 @@ export default function AnalyserScreen() {
                   adjustsFontSizeToFit={true}
                   minimumFontScale={0.75}
                 >
-                  {formatCurrencyAmount(analytics.yourPaidPaise, userCurrency)}
+                  {analytics.yourPaidPaise === null ? '—' : formatCurrencyAmount(analytics.yourPaidPaise, userCurrency)}
                 </Text>
               </View>
               <View style={[styles.heroDivider, { backgroundColor: isDark ? 'rgba(255,255,255,0.08)' : colors.borderLight }]} />
@@ -1744,7 +1511,7 @@ export default function AnalyserScreen() {
                   adjustsFontSizeToFit={true}
                   minimumFontScale={0.75}
                 >
-                  {formatCurrencyAmount(analytics.yourSharePaise, userCurrency)}
+                  {analytics.yourSharePaise === null ? '—' : formatCurrencyAmount(analytics.yourSharePaise, userCurrency)}
                 </Text>
               </View>
             </View>
@@ -1790,7 +1557,7 @@ export default function AnalyserScreen() {
                 adjustsFontSizeToFit={true}
                 minimumFontScale={0.72}
               >
-                {formatCurrencyAmount(analytics.yourPaidPaise, userCurrency)}
+                {analytics.yourPaidPaise === null ? '—' : formatCurrencyAmount(analytics.yourPaidPaise, userCurrency)}
               </Text>
             </View>
 
@@ -1806,7 +1573,7 @@ export default function AnalyserScreen() {
                 adjustsFontSizeToFit={true}
                 minimumFontScale={0.72}
               >
-                {formatCurrencyAmount(analytics.yourSharePaise, userCurrency)}
+                {analytics.yourSharePaise === null ? '—' : formatCurrencyAmount(analytics.yourSharePaise, userCurrency)}
               </Text>
             </View>
 
@@ -2528,7 +2295,7 @@ export default function AnalyserScreen() {
                           ]}
                           numberOfLines={1}
                         >
-                          {exp.isMyExpense ? 'Paid by You' : `Paid by ${exp.payerName}`}
+                          {exp.allocationIssue === 'payer' ? 'Unknown payer' : exp.allocationIssue ? 'Participants unconfirmed' : exp.mySharePaise === null ? 'Membership unconfirmed' : exp.isMyExpense ? 'Paid by You' : `Paid by ${exp.payerName}`}
                         </Text>
                         <Text style={[styles.expenseExplorerTripBadge, { color: colors.textMuted, fontSize: sf(11) }]} numberOfLines={1}>
                           • {exp.trip_name}
@@ -2573,7 +2340,7 @@ export default function AnalyserScreen() {
                             {exp.payment_mode.toUpperCase()}
                           </Text>
                         </View>
-                        {exp.mySharePaise > 0 && !exp.isMyExpense && (
+                        {exp.mySharePaise !== null && exp.mySharePaise > 0 && !exp.isMyExpense && (
                           <View style={[styles.miniBadgeTag, { backgroundColor: 'rgba(239, 68, 68, 0.12)' }]}>
                             <Text style={[styles.miniBadgeText, { color: colors.danger, fontSize: sf(10) }]}>
                               Your Share: {formatCurrencyAmount(exp.mySharePaise, userCurrency)}
@@ -2943,7 +2710,7 @@ export default function AnalyserScreen() {
                       }}
                     >
                       {p.avatarUrl ? (
-                        <Image source={{ uri: p.avatarUrl }} style={styles.modalAvatarImg} />
+                        <PrivateImage source={{ uri: p.avatarUrl }} style={styles.modalAvatarImg} />
                       ) : (
                         <View
                           style={[

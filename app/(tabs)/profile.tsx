@@ -1,3 +1,5 @@
+import PrivateImage from '../../src/components/PrivateImage';
+import { CURRENT_APP_VERSION } from '../../src/services/appUpdateService';
 import React, { useState } from 'react';
 import {
   View,
@@ -256,7 +258,7 @@ export default function ProfileScreen() {
           onPress={() => setPhotoPickerVisible(true)}
         >
           {avatarUrl && !imageLoadError ? (
-            <Image
+            <PrivateImage
               key={avatarUrl}
               source={{ uri: avatarUrl }}
               style={styles.avatarImage}
@@ -539,8 +541,8 @@ export default function ProfileScreen() {
         </TouchableOpacity>
       )}
 
-      <Text style={[styles.footerVersionText, { color: colors.textMuted }]}>
-        Split Your Trip • v1.0.31
+      <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.footerVersionText, { color: colors.textMuted }]}>
+        Split Your Trip • v{CURRENT_APP_VERSION}
       </Text>
       </ScrollView>
 

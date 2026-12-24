@@ -1,3 +1,4 @@
+import PrivateImage from '../src/components/PrivateImage';
 import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
@@ -225,7 +226,7 @@ export default function SettingsScreen() {
         <View style={styles.userRow}>
           <View style={[styles.avatar, { backgroundColor: colors.primaryLight, overflow: 'hidden' }]}>
             {profile?.avatar_url ? (
-              <Image
+              <PrivateImage
                 source={{ uri: profile.avatar_url }}
                 style={{ width: '100%', height: '100%' }}
                 resizeMode="cover"

@@ -1,0 +1,146 @@
+import { describe, expect, test, jest, beforeEach } from '@jest/globals';
+
+describe('Optimized receiptOcr pipeline', () => {
+  beforeEach(() => {
+    jest.resetModules();
+    jest.clearAllMocks();
+  });
+
+  test('skips remote Vision and ImageManipulator when Android ML Kit succeeds with high confidence', async () => {
+    const mockRecognizeText = jest.fn(async () =>
+      'Payment successful\nPaid to\nGOA BEACH TAXI\ngoabeachtaxi@okaxis\n₹ 780.00\nUPI Transaction ID\n626019483720'
+    );
+    const mockInvoke = jest.fn(async () => ({ data: null, error: null }));
+    const mockManipulate = jest.fn(async () => ({ base64: 'abc' }));
+    const mockFetch = jest.fn();
+    (global as any).fetch = mockFetch;
+
+    jest.doMock('react-native', () => ({
+      Platform: { OS: 'android' },
+      NativeModules: { SplitOcr: { recognizeText: mockRecognizeText } },
+      NativeEventEmitter: class {
+        addListener() {
+          return { remove() {} };
+        }
+      },
+    }));
+    jest.doMock('expo-file-system', () => ({
+      EncodingType: { Base64: 'base64' },
+      getInfoAsync: jest.fn(async () => ({ exists: false })),
+      readAsStringAsync: jest.fn(async () => ''),
+    }));
+    jest.doMock('expo-image-manipulator', () => ({
+      SaveFormat: { JPEG: 'jpeg' },
+      manipulateAsync: mockManipulate,
+    }));
+    jest.doMock('../src/lib/supabase', () => ({
+      supabase: { functions: { invoke: mockInvoke } },
+    }));
+
+    const { extractPaymentFromScreenshot } = require('../src/services/receiptOcr');
+
+    const first = await extractPaymentFromScreenshot('/tmp/gpay_test_1.png');
+    expect(first.parsed.amountPaise).toBe(78000);
+    expect(first.parsed.receiverName).toBe('Goa Beach Taxi');
+    expect(mockRecognizeText).toHaveBeenCalledTimes(1);
+    expect(mockManipulate).not.toHaveBeenCalled();
+    expect(mockInvoke).not.toHaveBeenCalled();
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    // Second call on same URI hits short-TTL cache without re-running ML Kit
+    const second = await extractPaymentFromScreenshot('/tmp/gpay_test_1.png');
+    expect(second.parsed.amountPaise).toBe(78000);
+    expect(mockRecognizeText).toHaveBeenCalledTimes(1);
+  });
+
+  test('localOnly option never calls cloud OCR even if native OCR yields empty text', async () => {
+    const mockRecognizeText = jest.fn(async () => '');
+    const mockFetch = jest.fn();
+    (global as any).fetch = mockFetch;
+
+    jest.doMock('react-native', () => ({
+      Platform: { OS: 'android' },
+      NativeModules: { SplitOcr: { recognizeText: mockRecognizeText } },
+      NativeEventEmitter: class {
+        addListener() {
+          return { remove() {} };
+        }
+      },
+    }));
+    jest.doMock('expo-file-system', () => ({
+      EncodingType: { Base64: 'base64' },
+      getInfoAsync: jest.fn(async () => ({ exists: true, size: 1000 })),
+      readAsStringAsync: jest.fn(async () => 'AAAA'),
+    }));
+    jest.doMock('../src/lib/supabase', () => ({
+      supabase: { functions: { invoke: jest.fn() } },
+    }));
+
+    const { recognizeTextFromImage } = require('../src/services/receiptOcr');
+    const text = await recognizeTextFromImage('/tmp/probe.jpg', { localOnly: true });
+    expect(text).toBe('');
+    expect(mockRecognizeText).toHaveBeenCalledTimes(1);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  test('races cloud engines in parallel and applies cooldown when analyze-receipt returns 404', async () => {
+    const mockInvoke = jest.fn(async () => ({
+      data: null,
+      error: { message: 'Edge Function returned a non-2xx status code', context: { status: 404 } },
+    }));
+    const abortedSignals: boolean[] = [];
+
+    (global as any).fetch = jest.fn((_url: string, init: any) => {
+      const form: any = init.body;
+      const engine = typeof form?.get === 'function' ? form.get('OCREngine') : undefined;
+      if (engine === '1') {
+        return Promise.resolve({
+          json: async () => ({
+            ParsedResults: [{ ParsedText: 'Payment successful\nPaid to Chai Point\n₹ 245.00' }],
+          }),
+        });
+      }
+      // Slower engine 2 should be aborted when engine 1 succeeds with high confidence
+      return new Promise(resolve => {
+        init.signal?.addEventListener('abort', () => {
+          abortedSignals.push(true);
+          resolve({ json: async () => ({}) });
+        });
+      });
+    });
+
+    jest.doMock('react-native', () => ({
+      Platform: { OS: 'ios' },
+      NativeModules: {},
+      NativeEventEmitter: class {
+        addListener() {
+          return { remove() {} };
+        }
+      },
+    }));
+    jest.doMock('expo-file-system', () => ({
+      EncodingType: { Base64: 'base64' },
+      getInfoAsync: jest.fn(async () => ({ exists: true, size: 50_000 })),
+      readAsStringAsync: jest.fn(async () => 'ZmFrZUJhc2U2NA=='),
+    }));
+    jest.doMock('../src/lib/supabase', () => ({
+      supabase: { functions: { invoke: mockInvoke } },
+    }));
+
+    const { extractPaymentFromScreenshot } = require('../src/services/receiptOcr');
+
+    const res = await extractPaymentFromScreenshot('/tmp/ios_gpay.png');
+    expect(res.parsed.amountPaise).toBe(24500);
+    expect(abortedSignals.length).toBe(1);
+    expect(mockInvoke).not.toHaveBeenCalled();
+
+    // Now test low-confidence / empty OCR hitting 404 cooldown
+    (global as any).fetch = jest.fn(async () => ({
+      json: async () => ({ ParsedResults: [{ ParsedText: 'Unreadable blur' }] }),
+    }));
+    await extractPaymentFromScreenshot('/tmp/blur1.png');
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+    await extractPaymentFromScreenshot('/tmp/blur2.png');
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+  });
+});

@@ -1,3 +1,5 @@
+import { CURRENT_APP_VERSION, CURRENT_BUILD_NUMBER } from '../src/services/appUpdateService';
+import { useResponsive } from '../src/theme/responsive';
 import React from 'react';
 import {
   View,
@@ -16,6 +18,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../src/theme/useThemeStore';
 
 export default function AboutUsScreen() {
+  const { scaleFont } = useResponsive();
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
@@ -39,7 +42,7 @@ export default function AboutUsScreen() {
       style={[styles.container, { backgroundColor: colors.background }]}
       contentContainerStyle={[
         styles.content,
-        { paddingBottom: Math.max(insets.bottom, 24) + 40 },
+        { maxWidth: 840, width: '100%', alignSelf: 'center', paddingBottom: Math.max(insets.bottom, 24) + 40 },
       ]}
       showsVerticalScrollIndicator={false}
     >
@@ -89,13 +92,13 @@ export default function AboutUsScreen() {
 
         <View style={styles.versionRow}>
           <View style={[styles.versionPill, { backgroundColor: isDark ? '#263143' : '#E2E8F0' }]}>
-            <Text style={[styles.versionText, { color: colors.textSecondary }]}>
-              Version 1.0.36 (Build 37)
+            <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.versionText, { fontSize: scaleFont(11), color: colors.textSecondary }]}>
+              Version {CURRENT_APP_VERSION} (Build {CURRENT_BUILD_NUMBER})
             </Text>
           </View>
           <View style={[styles.versionPill, { backgroundColor: isDark ? '#263143' : '#E2E8F0' }]}>
-            <Text style={[styles.versionText, { color: colors.textSecondary }]}>
-              Production Release
+            <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.versionText, { fontSize: scaleFont(11), color: colors.textSecondary }]}>
+              {Platform.select({ ios: 'iOS', android: 'Android', web: 'Web', default: Platform.OS })}
             </Text>
           </View>
         </View>
@@ -317,10 +320,13 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   versionRow: {
+    flexWrap: 'wrap',
+    justifyContent: 'center',
     flexDirection: 'row',
     gap: 8,
   },
   versionPill: {
+    maxWidth: '100%',
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 12,

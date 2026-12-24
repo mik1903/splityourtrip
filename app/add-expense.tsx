@@ -1,3 +1,5 @@
+import { searchContacts } from '../src/services/contactSearch';
+import { ledgerKind } from '../src/services/tripIdentity';
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   View,
@@ -34,7 +36,7 @@ export default function AddExpenseScreen() {
   const { colors, isDark } = useTheme();
   const { user, profile } = useAuthStore();
   const { trips, createTrip, findOrCreateFriendSplitTrip, isLoading: tripsLoading, fetchTrips, initTrips } = useTripStore();
-  const { contacts, isLoading: contactsLoading, initContacts, addManualFriend } = useContactsStore();
+  const { contacts, deviceContacts, hasPermission, isLoading: contactsLoading, initContacts, addManualFriend } = useContactsStore();
 
   const {
     action,
@@ -152,13 +154,7 @@ export default function AddExpenseScreen() {
   const groupTripsOnly = useMemo(() => {
     const seen = new Set<string>();
     return trips.filter(t => {
-      if (
-        t.trip_type === 'friend_split' ||
-        (t as any).is_friend_split ||
-        t.name.toLowerCase().startsWith('split with ')
-      ) {
-        return false;
-      }
+      if (!['group','trip'].includes(ledgerKind(t)) || (t.status && t.status !== 'active')) return false;
       if (seen.has(t.id)) return false;
       seen.add(t.id);
       return true;
@@ -200,15 +196,7 @@ export default function AddExpenseScreen() {
     return [...pendingList, ...regularList];
   }, [contacts]);
 
-  const filteredContacts = useMemo(() => {
-    if (!searchQuery.trim()) return sortedContacts;
-    const q = searchQuery.toLowerCase().trim();
-    return sortedContacts.filter(
-      c =>
-        c.name.toLowerCase().includes(q) ||
-        (c.phoneNumber && c.phoneNumber.includes(q))
-    );
-  }, [sortedContacts, searchQuery]);
+  const filteredContacts = useMemo(()=>searchQuery.trim() ? searchContacts(contacts,deviceContacts,searchQuery) : sortedContacts,[contacts,deviceContacts,searchQuery,sortedContacts]);
 
   const paginatedContacts = useMemo(
     () => filteredContacts.slice(0, friendsVisibleCount),
@@ -262,7 +250,7 @@ export default function AddExpenseScreen() {
         newTripName.trim(),
         activeUser?.id,
         profile?.full_name || 'Me',
-        'group',
+        'trip',
         undefined,
         null,
         null,
@@ -440,7 +428,7 @@ export default function AddExpenseScreen() {
               { color: activeTab === 'trips' ? colors.primary : colors.textSecondary },
             ]}
           >
-            In a Trip ({groupTripsOnly.length})
+            Groups & trips
           </Text>
         </TouchableOpacity>
 
@@ -486,7 +474,7 @@ export default function AddExpenseScreen() {
           <TextInput
             style={[styles.searchInput, { color: colors.text }]}
             placeholder={
-              activeTab === 'trips' ? 'Search group trips...' : 'Search friends by name or phone...'
+              activeTab === 'trips' ? 'Search groups or trips...' : 'Search friends by name or phone...'
             }
             placeholderTextColor={colors.textMuted}
             value={searchQuery}
@@ -501,6 +489,7 @@ export default function AddExpenseScreen() {
         </View>
       </View>
 
+      {!hasPermission && activeTab !== 'trips' && <Text style={{color:colors.primary,padding:10}} onPress={()=>initContacts(true)}>Allow phone contacts</Text>}
       {/* Main Content Area */}
       {activeTab === 'trips' ? (
         <FlatList
@@ -571,7 +560,7 @@ export default function AddExpenseScreen() {
               </View>
               <View style={{ flex: 1, marginLeft: 12 }}>
                 <Text style={[styles.itemName, { color: colors.text }]} numberOfLines={1}>
-                  {trip.name}
+                  {ledgerKind(trip)==='group' ? 'Group' : 'Trip'} · {trip.name}
                 </Text>
                 <Text style={[styles.itemDetail, { color: colors.textSecondary }]}>
                   {trip.currency || 'INR'} • {new Date(trip.created_at).toLocaleDateString()}

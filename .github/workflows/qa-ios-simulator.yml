@@ -1,0 +1,58 @@
+name: iOS simulator QA
+on:
+  push:
+    branches: ['codex/qa-ios-1.0.83']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - run: npm ci --legacy-peer-deps
+      - name: Install native dependencies
+        working-directory: ios
+        run: pod install --repo-update
+      - name: Build for Intel iOS Simulator
+        shell: bash
+        run: |
+          set -eo pipefail
+          VERSION=$(node -p 'require("./app.json").expo.version')
+          NUMBER=$(node -p 'require("./app.json").expo.ios.buildNumber')
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          xcodebuild -workspace ios/SplitYourTrip.xcworkspace -scheme SplitYourTrip \
+            -configuration Release -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/sim" ARCHS=x86_64 ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$NUMBER" \
+            build > "$RUNNER_TEMP/build.log" 2>&1 || {
+              grep -E 'error:|fatal error|BUILD FAILED' "$RUNNER_TEMP/build.log" | tail -50
+              tail -25 "$RUNNER_TEMP/build.log"
+              exit 1
+            }
+          APP="$RUNNER_TEMP/sim/Build/Products/Release-iphonesimulator/SplitYourTrip.app"
+          test "$(plutil -extract CFBundleShortVersionString raw "$APP/Info.plist")" = "$VERSION"
+          test "$(plutil -extract CFBundleVersion raw "$APP/Info.plist")" = "$NUMBER"
+          test "$(plutil -extract DTPlatformName raw "$APP/Info.plist")" = iphonesimulator
+          lipo "$APP/SplitYourTrip" -verify_arch x86_64
+          test -s "$APP/main.jsbundle"
+          ditto -c -k --keepParent "$APP" "$RUNNER_TEMP/SplitYourTrip-simulator.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SplitYourTrip-${{ env.VERSION }}-simulator-x86_64
+          path: ${{ runner.temp }}/SplitYourTrip-simulator.zip
+          retention-days: 3
+          if-no-files-found: error

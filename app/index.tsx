@@ -1,3 +1,4 @@
+import { tripLinkPath } from '../src/services/tripLinks';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   View,
@@ -19,7 +20,7 @@ if (Platform.OS === 'android' && UIManager.setLayoutAnimationEnabledExperimental
   UIManager.setLayoutAnimationEnabledExperimental(true);
 }
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useRouter, usePathname } from 'expo-router';
+import { useRouter, usePathname, useFocusEffect } from 'expo-router';
 import { useAuthStore } from '../src/features/auth/useAuthStore';
 import { useTripStore } from '../src/features/trips/useTripStore';
 import { useTheme, ThemeMode } from '../src/theme/useThemeStore';
@@ -44,6 +45,20 @@ export default function SplashScreen() {
   const splashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pathnameRef = useRef(pathname);
   pathnameRef.current = pathname;
+
+  // Cold links put the splash route behind the destination. Back can focus
+  // it after the normal splash timer has been cancelled by the initial URL.
+  useFocusEffect(React.useCallback(() => {
+    if (authLoading) return;
+    let focused = true;
+    Linking.getInitialURL().then(url => {
+      if (!focused || !tripLinkPath(url)) return;
+      hasRedirectedRef.current = true;
+      navigatingRef.current = true;
+      router.replace(user?.id ? '/(tabs)' : '/(auth)/login');
+    }).catch(() => {});
+    return () => { focused = false; };
+  }, [authLoading, user?.id, router]));
 
   const isExternalSource = (url: string | null) => {
     if (!url) return false;
@@ -430,6 +445,7 @@ export default function SplashScreen() {
           return;
         }
 
+        if (tripLinkPath(initialUrl)) return;
         const clean = (initialUrl || '').toLowerCase();
         if (clean.includes('voice') || clean.includes('copilot') || clean.includes('widget')) {
           router.replace('/(tabs)?openVoice=true' as any);

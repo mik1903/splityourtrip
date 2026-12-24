@@ -1,3 +1,4 @@
+import PrivateImage from './PrivateImage';
 import React, { useState } from 'react';
 import { View, Text, Image, StyleSheet, StyleProp, ViewStyle, ImageStyle, TextStyle } from 'react-native';
 import { useTheme } from '../theme/useThemeStore';
@@ -73,7 +74,7 @@ export const TripCoverBadge: React.FC<TripCoverBadgeProps> = ({
         <Text style={[styles.emojiText, { fontSize: scaleFont(size * 0.5), position: 'absolute' }, textStyle]}>
           {fallbackEmoji}
         </Text>
-        <Image
+        <PrivateImage
           source={{ uri: imageUrl }}
           style={[
             styles.image,

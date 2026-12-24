@@ -1,11 +1,12 @@
+import { ledgerKind, confirmedViewer } from './tripIdentity';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import { AppStorage } from '../lib/storage';
 import { calculateSettlement } from './settle';
 import { FriendContact, normalizePhone, normalizeNameForMatch, getContactNameByPhone, getEffectiveContactName, isGenericPlaceholder, isSelfContact } from '../features/contacts/useContactsStore';
 import { Trip, TripMember, Expense, ExpenseSplit } from '../types/database';
-import { computeBalances, normalizeExpensesForTrip, findMyMember, parseMessagePayload, deletedTripIdsSet } from '../features/trips/useTripStore';
+import { computeBalances, normalizeExpensesForTrip, parseMessagePayload, deletedTripIdsSet } from '../features/trips/useTripStore';
 import { getBilateralBlockedSet, parseTripBlockMeta } from './blockService';
-import { matchesContactName, cleanContactName } from './voiceExpenseParser';
+
 
 export interface FriendsApiResult {
   totalOwedToYouPaise: number;
@@ -67,7 +68,8 @@ export async function fetchFriendsSummaryApi(
     try {
       const rawCache = await AppStorage.getItem(cacheKey);
       if (rawCache) {
-        cachedResult = JSON.parse(rawCache);
+        const parsed = JSON.parse(rawCache);
+        if (parsed.directOnly === true && parsed.verifiedFor === userId) cachedResult = parsed;
       }
     } catch {}
 
@@ -105,22 +107,13 @@ export async function fetchFriendsSummaryApi(
       } catch {}
     }
 
-    const cleanUserPhone = myUserPhone ? normalizePhone(myUserPhone) : '';
-    const last10Digits = cleanUserPhone && cleanUserPhone.length >= 6 ? cleanUserPhone.slice(-10) : '';
-    const memberQuery = last10Digits
-      ? `profile_id.eq.${userId},user_id.eq.${userId},phone_number.ilike.%${last10Digits}%`
-      : `profile_id.eq.${userId},user_id.eq.${userId}`;
-
-    // 2. Fetch all trips where user is creator, friend, or a member, or sent chat messages
-    const [memberTripsRes, createdTripsRes, friendTripsRes, messageTripsRes] = await Promise.all([
-      sb
-        .from('trip_members')
-        .select('trip_id, id, profile_id, display_name, phone_number')
-        .or(memberQuery),
-      sb.from('trips').select('id, name, trip_type, friend_id, created_by').eq('created_by', userId),
-      sb.from('trips').select('id, name, trip_type, friend_id, created_by').eq('friend_id', userId),
-      sb.from('trip_messages').select('trip_id').eq('sender_id', userId).limit(100),
-    ]);
+    // Only a linked roster row establishes access. A stale friend_id, a phone
+    // match or a historical chat message cannot establish membership.
+    const memberTripsRes = await sb.from('trip_members')
+      .select('trip_id,profile_id,user_id,status', { count: 'exact' })
+      .or(`profile_id.eq.${userId},user_id.eq.${userId}`);
+    if (memberTripsRes.error || !memberTripsRes.data ||
+        memberTripsRes.count !== memberTripsRes.data.length) throw Error('Incomplete membership read');
 
     // Also collect local trip IDs from storage to include offline/local trips
     let localTrips: Trip[] = [];
@@ -129,16 +122,23 @@ export async function fetchFriendsSummaryApi(
       if (rawLocal) localTrips = JSON.parse(rawLocal);
     } catch {}
 
-    const tripIds = Array.from(
+    const candidates = Array.from(
       new Set([
-        ...(memberTripsRes.data || []).map((r: any) => r.trip_id),
-        ...(createdTripsRes.data || []).map((r: any) => r.id),
-        ...(friendTripsRes.data || []).map((r: any) => r.id),
-        ...(messageTripsRes.data || []).map((r: any) => r.trip_id),
-        ...localTrips.map(t => t.id),
+        ...memberTripsRes.data.map((r: any) => r.trip_id),
+        ...localTrips.filter(t => t.created_by === userId && (t as any)._pendingSync).map(t => t.id),
       ])
     ).filter(id => Boolean(id) && !deletedTripIdsSet.has(id));
 
+    const allTripsRes = candidates.length
+      ? await sb.from('trips').select('id, name, trip_type, friend_id, created_by, description').in('id', candidates)
+      : {data: [],error:null};
+    if (allTripsRes.error) throw Error('Incomplete trip metadata');
+    const remoteTrips = allTripsRes.data || [];
+    type LedgerMetadata = Pick<Trip, 'id' | 'name' | 'description' | 'trip_type' | 'friend_id' | 'created_by'>;
+    const allTripsMap = new Map<string, LedgerMetadata>();
+    localTrips.forEach(t => allTripsMap.set(t.id,t));
+    remoteTrips.forEach((t: LedgerMetadata) => allTripsMap.set(t.id,t));
+    const tripIds = candidates.filter(id=>ledgerKind(allTripsMap.get(id))==='friend_split');
     if (tripIds.length === 0) {
       const emptyResult: FriendsApiResult = {
         totalOwedToYouPaise: 0,
@@ -146,20 +146,20 @@ export async function fetchFriendsSummaryApi(
         netOverallPaise: 0,
         friends: [],
       };
-      await AppStorage.setItem(cacheKey, JSON.stringify(emptyResult)).catch(() => {});
+      await AppStorage.setItem(cacheKey, JSON.stringify({ ...emptyResult, directOnly: true, verifiedFor: userId })).catch(() => {});
       return emptyResult;
     }
 
-    // Concurrently fetch trips metadata, members, expenses, recent messages, and bilateral blocks
-    const [allTripsRes, allMembersRes, allExpensesRes, allMessagesRes, bilateralBlocks] = await Promise.all([
-      sb.from('trips').select('id, name, trip_type, friend_id, created_by, description').in('id', tripIds),
-      sb.from('trip_members').select('*').in('trip_id', tripIds),
+    // Never fetch group or trip messages and bills into the Friends summary.
+    const [allMembersRes, allExpensesRes, allMessagesRes, bilateralBlocks] = await Promise.all([
+      sb.from('trip_members').select('*', { count: 'exact' }).in('trip_id', tripIds),
       sb.from('expenses').select('*').in('trip_id', tripIds),
       sb.from('trip_messages').select('id, trip_id, sender_id, message, created_at').in('trip_id', tripIds).order('created_at', { ascending: false }).limit(400),
       getBilateralBlockedSet(userId, myUserPhone),
     ]);
 
-    const remoteTrips = allTripsRes.data || [];
+    if (allMembersRes.error || !allMembersRes.data || allMembersRes.count !== allMembersRes.data.length ||
+        allExpensesRes.error || allTripsRes.error) throw Error('Incomplete friend data');
     const remoteMembers = allMembersRes.data || [];
     const remoteExpenses = allExpensesRes.data || [];
     const remoteMessages = allMessagesRes.data || [];
@@ -193,12 +193,11 @@ export async function fetchFriendsSummaryApi(
     const splitsRes = expIds.length > 0
       ? await sb.from('expense_splits').select('*').in('expense_id', expIds)
       : { data: [] };
+    if ('error' in splitsRes && splitsRes.error) throw Error('Incomplete friend shares');
     const allSplits = splitsRes.data || [];
 
     // Map trips for lookup
-    const allTripsMap = new Map<string, any>();
-    remoteTrips.forEach((t: any) => allTripsMap.set(t.id, t));
-    localTrips.forEach(t => allTripsMap.set(t.id, t));
+
 
     // Preload last-read timestamps for all trips in parallel
     const lastReadMap = new Map<string, number>();
@@ -225,12 +224,6 @@ export async function fetchFriendsSummaryApi(
       if (m.profile_id && m.profile_id !== userId) allProfileIds.add(m.profile_id);
       if (m.user_id && m.user_id !== userId) allProfileIds.add(m.user_id);
     });
-    remoteTrips.forEach((t: any) => {
-      if (t.friend_id && t.friend_id !== userId) allProfileIds.add(t.friend_id);
-      if (t.created_by && t.created_by !== userId) allProfileIds.add(t.created_by);
-    });
-
-    // Filter strictly to valid UUIDs to prevent PostgreSQL 400 Bad Request: invalid input syntax for type uuid: "910"
     const validProfileIds = Array.from(allProfileIds).filter(
       id => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
     );
@@ -276,116 +269,29 @@ interface FriendMapEntry {
         if (raw) localDetails = JSON.parse(raw);
       } catch {}
 
-      const tMembers: TripMember[] = [
-        ...remoteMembers.filter((m: any) => m.trip_id === tId),
-        ...(localDetails?.members || []).filter(
-          (lm: any) => !remoteMembers.some((rm: any) => rm.id === lm.id || (lm.profile_id && rm.profile_id === lm.profile_id))
-        ),
-      ];
+      const live = remoteMembers.filter((m: any) => m.trip_id === tId);
+      const pending = localTrips.some(t => t.id === tId && t.created_by === userId && (t as any)._pendingSync);
+      const tMembers: TripMember[] = !live.length && pending
+        ? (localDetails?.members || []).filter((m: TripMember) => m.trip_id === tId)
+        : live;
+      const myMember = confirmedViewer(tMembers, userId);
+      if (!myMember) continue;
 
       const tExpenses: any[] = [
         ...remoteExpenses.filter((e: any) => e.trip_id === tId),
         ...(localDetails?.expenses || []).filter(
-          (le: any) => !remoteExpenses.some((re: any) => re.id === le.id)
+          (le: any) => le.trip_id === tId && !remoteExpenses.some((re: any) => re.id === le.id)
         ),
       ];
 
       const tripMeta = allTripsMap.get(tId);
-      const isOneOnOneTrip = tripMeta && (tripMeta.trip_type === 'friend_split' || tripMeta.name?.toLowerCase().startsWith('split with '));
+      const isOneOnOneTrip = ledgerKind(tripMeta) === 'friend_split';
+      if (!isOneOnOneTrip || tMembers.length !== 2) continue;
       if (isOneOnOneTrip && (blockedTripIds.has(tId) || parseTripBlockMeta(tripMeta?.description)?.is_blocked)) {
         continue;
       }
       const lastReadMs = lastReadMap.get(tId) || 0;
       const tMessages = remoteMessages.filter((m: any) => m.trip_id === tId);
-
-      // Handle friend split trips where member row might not have been created yet
-      if (tMembers.length <= 1 && tripMeta && (tripMeta.trip_type === 'friend_split' || tripMeta.name?.toLowerCase().startsWith('split with '))) {
-        const otherPersonId = tripMeta.created_by === userId ? tripMeta.friend_id : (tripMeta.friend_id === userId ? tripMeta.created_by : null);
-        if (otherPersonId) {
-          const prof = profilesMap.get(otherPersonId);
-          const otherMember = remoteMembers.find((m: any) =>
-            m.trip_id === tId &&
-            (m.profile_id === otherPersonId || m.user_id === otherPersonId || (!m.profile_id && m.role === 'admin' && tripMeta.created_by === otherPersonId))
-          );
-          const friendPhone = prof?.phone_number || otherMember?.phone_number || undefined;
-          const isTripCreatedByMe = tripMeta.created_by === userId;
-          // CRITICAL: If the trip was created by the other person, the name in 'Split with [Name]' is ME, NOT the friend!
-          const rawTripFriendName = isTripCreatedByMe
-            ? tripMeta.name?.replace(/^split with /i, '').trim()
-            : null;
-
-          const otherMemberDisplayName = (!isTripCreatedByMe && otherMember?.display_name && otherMember.display_name !== 'You' && (!myUserName || normalizeNameForMatch(otherMember.display_name) !== normalizeNameForMatch(myUserName)))
-            ? otherMember.display_name
-            : null;
-
-          const friendName = getEffectiveContactName({
-            phoneNumber: friendPhone,
-            contactName: isTripCreatedByMe ? rawTripFriendName : null,
-            displayName: isTripCreatedByMe ? rawTripFriendName : otherMemberDisplayName,
-            profileName: prof?.full_name || (prof as any)?.name,
-            fallback: prof?.full_name || (prof as any)?.name || (isTripCreatedByMe ? (rawTripFriendName || 'Friend') : (otherMemberDisplayName || 'Friend')),
-            currentUserName: myUserName,
-          });
-          const normPhone = normalizePhone(friendPhone);
-          const friendKey = normPhone || otherPersonId;
-          const entry: FriendMapEntry = friendMap.get(friendKey) || {
-            id: otherPersonId,
-            name: friendName,
-            phoneNumber: friendPhone,
-            cleanPhone: normPhone || undefined,
-            profileId: otherPersonId,
-            isGuest: false,
-            avatarUrl: prof?.avatar_url || otherMember?.avatar_url || undefined,
-            owedToYouPaise: 0,
-            youOwePaise: 0,
-            trips: new Set<string>(),
-            unseenMessagesCount: 0,
-            lastMessageAt: undefined,
-          };
-          if (!entry.name || entry.name === 'Friend' || (myUserName && normalizeNameForMatch(entry.name) === normalizeNameForMatch(myUserName))) {
-            entry.name = friendName;
-          }
-          if (friendPhone && !entry.phoneNumber) {
-            entry.phoneNumber = friendPhone;
-            entry.cleanPhone = normPhone || undefined;
-          }
-          entry.trips.add(tId);
-
-          // Check unseen messages in this trip
-          for (const msg of (tMessages as any[])) {
-            const isSenderOther = msg.sender_id && msg.sender_id !== userId;
-            if (!isSenderOther) continue;
-
-            const parsed = parseMessagePayload(msg.message || msg.content || '');
-            const isSeen = msg.is_seen !== undefined ? !!msg.is_seen : (parsed.is_seen !== undefined ? !!parsed.is_seen : false);
-            const msgTime = new Date(msg.created_at).getTime();
-
-            // A message is unseen ONLY if it is not marked seen AND was sent after user's lastRead timestamp (or user never opened the chat)
-            const isUnseen = !isSeen && (lastReadMs > 0 ? msgTime > lastReadMs : true);
-            if (isUnseen) {
-              entry.unseenMessagesCount += 1;
-            }
-            if (!entry.lastMessageAt || msg.created_at > entry.lastMessageAt) {
-              entry.lastMessageAt = msg.created_at;
-            }
-          }
-
-          friendMap.set(friendKey, entry);
-        }
-      }
-
-      if (tMembers.length === 0) continue;
-
-      let myMember = findMyMember(tMembers, userId, myUserPhone);
-      if (!myMember) {
-        if (tripMeta && tripMeta.created_by === userId) {
-          myMember = tMembers.find(m => m.role === 'admin') || tMembers[0];
-        } else if (tMembers.length === 2 && tripMeta && tripMeta.created_by) {
-          // In a 2-person split trip created by the other person, the admin is the creator, so the other member is ME!
-          myMember = tMembers.find(m => m.profile_id !== tripMeta.created_by && m.role !== 'admin') || tMembers.find(m => m.profile_id === userId);
-        }
-      }
-      if (!myMember) continue;
 
       // Attach splits to raw expenses
       const expensesWithSplits = tExpenses.map((exp: any) => {
@@ -407,7 +313,7 @@ interface FriendMapEntry {
       const settlements = calculateSettlement(netRecord);
 
       for (const otherMember of tMembers) {
-        if (otherMember.id === myMember.id) continue;
+        if (otherMember.id === myMember.id || otherMember.status === 'declined') continue;
         if (isSelfContact({
           id: otherMember.id,
           profileId: otherMember.profile_id,
@@ -417,12 +323,14 @@ interface FriendMapEntry {
           continue;
         }
 
-        const prof = otherMember.profile_id ? profilesMap.get(otherMember.profile_id) : null;
+        const linkedProfile = otherMember.profile_id || otherMember.user_id;
+        const prof = linkedProfile ? profilesMap.get(linkedProfile) : null;
         const friendPhone = prof?.phone_number || otherMember.phone_number || undefined;
         const normPhone = normalizePhone(otherMember.phone_number);
         const resolvedPhone = normalizePhone(friendPhone) || normPhone;
-        // Primary lookup key: normalized phone if available, then profile_id, then member.id
-        const friendKey = resolvedPhone || otherMember.profile_id || otherMember.id;
+        // A shared or recycled number must not combine two registered profiles.
+        const friendKey = linkedProfile ? 'profile:' + linkedProfile :
+          resolvedPhone ? 'guest:' + resolvedPhone : 'member:' + otherMember.id;
 
         const isOtherMemberMe = myUserName && otherMember.display_name && normalizeNameForMatch(otherMember.display_name) === normalizeNameForMatch(myUserName);
         const safeDisplayName = (!isOtherMemberMe && otherMember.display_name && otherMember.display_name !== 'You') ? otherMember.display_name : null;
@@ -437,11 +345,11 @@ interface FriendMapEntry {
         });
 
         const entry: FriendMapEntry = friendMap.get(friendKey) || {
-          id: otherMember.profile_id || otherMember.id,
+          id: linkedProfile || otherMember.id,
           name: resolvedFriendName,
           phoneNumber: friendPhone,
           cleanPhone: resolvedPhone || undefined,
-          profileId: otherMember.profile_id || undefined,
+          profileId: linkedProfile || undefined,
           isGuest: otherMember.is_guest,
           avatarUrl: prof?.avatar_url || (otherMember as any).avatar_url,
           owedToYouPaise: 0,
@@ -559,14 +467,7 @@ interface FriendMapEntry {
       const oneOnOneTrip = tripsArray.find(tId => {
         const meta = allTripsMap.get(tId);
         if (!meta) return false;
-        const isOneOnOne = meta.trip_type === 'friend_split' || meta.name?.toLowerCase().startsWith('split with ');
-        if (!isOneOnOne) return false;
-        const tFriendName = cleanContactName(meta.name.replace(/^split with\s+/i, ''));
-        const fClean = cleanContactName(finalResolvedName || f.name);
-        if (tFriendName && fClean && tFriendName !== fClean && !matchesContactName(fClean, tFriendName)) {
-          return false;
-        }
-        return true;
+        return ledgerKind(meta) === 'friend_split';
       });
       const defaultTripId = oneOnOneTrip || undefined;
 
@@ -626,7 +527,7 @@ interface FriendMapEntry {
     };
 
     // Cache computed result for subsequent opens
-    await AppStorage.setItem(cacheKey, JSON.stringify(result)).catch(() => {});
+    await AppStorage.setItem(cacheKey, JSON.stringify({ ...result, directOnly: true, verifiedFor: userId })).catch(() => {});
     return result;
   } catch (err: any) {
     console.warn('fetchFriendsSummaryApi notice:', err?.message);
@@ -637,9 +538,11 @@ interface FriendMapEntry {
   inFlightPromises.set(userId, executionPromise);
   try {
     const finalResult = await executionPromise;
-    memoryCache.set(userId, { timestamp: Date.now(), data: finalResult });
+    if (inFlightPromises.get(userId) === executionPromise) {
+      memoryCache.set(userId, { timestamp: Date.now(), data: finalResult });
+    }
     return finalResult;
   } finally {
-    inFlightPromises.delete(userId);
+    if (inFlightPromises.get(userId) === executionPromise) inFlightPromises.delete(userId);
   }
 }

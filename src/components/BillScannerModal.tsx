@@ -37,14 +37,12 @@ function looksLikeReceiptText(text: string): boolean {
 
 export interface ScannedBillResult {
   amount: string;
-  alternativeAmount?: string;
-  rupeeOcrMisread?: boolean;
-  rupeeOcrReason?: string;
   description: string;
   category: string;
   paymentMode: 'upi' | 'cash' | 'other';
   upiTxnId: string;
   detectedApp: string;
+  receiverName?: string;
   imageUri: string;
 }
 
@@ -142,7 +140,7 @@ export default function BillScannerModal({
       const probe = await camera.takePictureAsync({ quality: 0.18, skipProcessing: true });
       probeUri = probe?.uri;
       if (probeUri) {
-        const text = await recognizeTextFromImage(probeUri);
+        const text = await recognizeTextFromImage(probeUri, { localOnly: true });
         if (looksLikeReceiptText(text)) {
           liveScanEnabled.current = false;
           setProcessingStatus('Receipt found — capturing and reading details...');
@@ -184,12 +182,6 @@ export default function BillScannerModal({
         amountStr = rupees % 1 === 0 ? rupees.toString() : rupees.toFixed(2);
       }
 
-      let altAmountStr = '';
-      if (parsed.alternativeAmountPaise) {
-        const altRupees = parsed.alternativeAmountPaise / 100;
-        altAmountStr = altRupees % 1 === 0 ? altRupees.toString() : altRupees.toFixed(2);
-      }
-
       let desc = '';
       if (parsed.receiverName) {
         desc = parsed.app !== 'unknown' ? `Payment to ${parsed.receiverName}` : parsed.receiverName;
@@ -203,14 +195,12 @@ export default function BillScannerModal({
 
       const result: ScannedBillResult = {
         amount: amountStr,
-        alternativeAmount: altAmountStr,
-        rupeeOcrMisread: parsed.rupeeOcrMisreadDetected,
-        rupeeOcrReason: parsed.rupeeOcrReason,
         description: desc,
         category: parsed.suggestedCategory || 'Food',
-        paymentMode: parsed.app !== 'unknown' ? 'upi' : 'cash',
+        paymentMode: parsed.app !== 'unknown' || parsed.receiverVpa || parsed.upiTxnId ? 'upi' : 'cash',
         upiTxnId: parsed.upiTxnId || '',
         detectedApp: parsed.app || 'unknown',
+        receiverName: parsed.receiverName,
         imageUri: uri,
       };
 
@@ -227,17 +217,15 @@ export default function BillScannerModal({
             params: {
               imageUri: uri,
               amount: result.amount,
-              alternativeAmount: result.alternativeAmount || '',
-              rupeeOcrMisread: result.rupeeOcrMisread ? 'true' : 'false',
-              rupeeOcrReason: result.rupeeOcrReason || '',
               description: result.description,
               category: result.category,
               receiverName: parsed.receiverName || '',
               detectedApp: result.detectedApp,
               upiTxnId: result.upiTxnId,
+              ocrAttempted: '1',
             },
           });
-        }, 120);
+        }, 50);
       }
     } catch (e: any) {
       console.log('Error scanning image:', e);
@@ -291,7 +279,7 @@ export default function BillScannerModal({
 
       if (cameraRef.current) {
         const photo = await cameraRef.current.takePictureAsync({
-          quality: 0.6,
+          quality: 0.85,
           skipProcessing: false,
         });
         if (photo?.uri) {
@@ -304,7 +292,7 @@ export default function BillScannerModal({
       const result = await ImagePicker.launchCameraAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: false,
-        quality: 0.6,
+        quality: 1,
       });
 
       if (!result.canceled && result.assets && result.assets.length > 0) {
@@ -341,7 +329,7 @@ export default function BillScannerModal({
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: false,
-        quality: 0.6,
+        quality: 1,
       });
 
       if (!result.canceled && result.assets && result.assets.length > 0) {

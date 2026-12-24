@@ -1,3 +1,7 @@
+import PrivateImage from '../../src/components/PrivateImage';
+import ExpenseDirectory from '../../src/components/ExpenseDirectory';
+import { searchContacts } from '../../src/services/contactSearch';
+import { tripLinkPath } from '../../src/services/tripLinks';
 import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import {
   View,
@@ -40,35 +44,11 @@ export default function MyTripsScreen() {
   const insets = useSafeAreaInsets();
   const { user, profile, lastLoginAt } = useAuthStore();
   const { trips, fetchTrips, initTrips, createTrip, addMember, joinTripByCode, isLoading, isHydrated, setVoiceModalOpen } = useTripStore();
-  const { contacts, isLoading: contactsLoading, initContacts } = useContactsStore();
+  const { contacts, deviceContacts, hasPermission, isLoading: contactsLoading, initContacts } = useContactsStore();
   const { colors, isDark } = useTheme();
 
-  // Welcome greeting visible for 2 minutes after login, then auto-disables to free screen space
-  const WELCOME_GREETING_DURATION_MS = 2 * 60 * 1000;
-  const [showWelcomeGreeting, setShowWelcomeGreeting] = useState<boolean>(() => {
-    const last = useAuthStore.getState().lastLoginAt;
-    if (!last) return false;
-    return Date.now() - last < WELCOME_GREETING_DURATION_MS;
-  });
-
-  useEffect(() => {
-    if (!lastLoginAt) {
-      setShowWelcomeGreeting(false);
-      return;
-    }
-    const elapsed = Date.now() - lastLoginAt;
-    const remaining = WELCOME_GREETING_DURATION_MS - elapsed;
-    if (remaining <= 0) {
-      setShowWelcomeGreeting(false);
-      return;
-    }
-    setShowWelcomeGreeting(true);
-    const timer = setTimeout(() => {
-      setShowWelcomeGreeting(false);
-    }, remaining);
-    return () => clearTimeout(timer);
-  }, [lastLoginAt]);
-
+  const [kind,setKind] = useState<'group'|'trip'>('trip');
+  const label = kind === 'group' ? 'Group' : 'Trip';
   const [createModalVisible, setCreateModalVisible] = useState(false);
   const [joinModalVisible, setJoinModalVisible] = useState(false);
   const [createStep, setCreateStep] = useState<'details' | 'members'>('details');
@@ -96,6 +76,7 @@ export default function MyTripsScreen() {
 
   useEffect(() => {
     if (openCreate === 'true') {
+      setKind('trip');
       setCreateStep('details');
       setCreateModalVisible(true);
     }
@@ -112,6 +93,7 @@ export default function MyTripsScreen() {
   // Direct deep link listener for widget voice shortcut
   useEffect(() => {
     const handleVoiceUrl = (event: { url: string }) => {
+      if (tripLinkPath(event.url)) return;
       const u = (event?.url || '').toLowerCase();
       if (u.includes('voice-expense') || u.includes('openvoice') || u.includes('fromwidget') || u.includes('copilot')) {
         setTimeout(() => {
@@ -121,6 +103,7 @@ export default function MyTripsScreen() {
     };
     const sub = Linking.addEventListener('url', handleVoiceUrl);
     Linking.getInitialURL().then(url => {
+      if (tripLinkPath(url)) return;
       const u = (url || '').toLowerCase();
       if (u.includes('voice-expense') || u.includes('openvoice') || u.includes('fromwidget') || u.includes('copilot')) {
         setTimeout(() => {
@@ -136,16 +119,11 @@ export default function MyTripsScreen() {
     initTrips();
   }, [user?.id]);
 
-  // Pagination state (10 per page)
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
-  const [openingTripId, setOpeningTripId] = useState<string | null>(null);
   const lastFetchRef = useRef<number>(0);
 
   useFocusEffect(
     useCallback(() => {
-      setOpeningTripId(null);
+
 
       // Only refetch if more than 4 seconds elapsed to eliminate rapid flickering
       if (Date.now() - lastFetchRef.current > 4000) {
@@ -157,10 +135,6 @@ export default function MyTripsScreen() {
       }
     }, [user?.id, fetchTrips])
   );
-
-  const handleOpenTrip = (tripId: string) => {
-    router.push(`/trip/${tripId}`);
-  };
 
   const handlePickTripImage = async () => {
     try {
@@ -201,7 +175,7 @@ export default function MyTripsScreen() {
         newTripName.trim(),
         userId,
         userName,
-        'group',
+        kind,
         undefined,
         newTripImage,
         newTripDescription,
@@ -313,18 +287,7 @@ export default function MyTripsScreen() {
     }
   };
 
-  const filteredContacts = useMemo(() => {
-    if (!contactSearch.trim()) return contacts.slice(0, 30);
-    const query = contactSearch.toLowerCase().trim();
-    const cleanQ = normalizePhone(query);
-    return contacts
-      .filter(c => {
-        const nameMatch = c.name.toLowerCase().includes(query);
-        const phoneMatch = Boolean(cleanQ && c.cleanPhone && c.cleanPhone.includes(cleanQ));
-        return nameMatch || phoneMatch;
-      })
-      .slice(0, 30);
-  }, [contacts, contactSearch]);
+  const filteredContacts = useMemo(() => searchContacts(contacts,deviceContacts,contactSearch).slice(0,30),[contacts,deviceContacts,contactSearch]);
 
   const handleJoinTrip = async () => {
     const rawCode = inviteCode.trim();
@@ -390,344 +353,23 @@ export default function MyTripsScreen() {
   };
 
   // Only show deduplicated group trips here; 1-on-1 friend splits and personal "You" expenses are managed in Friends tab
-  const groupTrips = useMemo(() => {
-    const seenIds = new Set<string>();
-    return trips.filter(t => {
-      if (!t || !t.id) return false;
-      const lowerName = (t.name || '').toLowerCase().trim();
-      if (
-        t.trip_type === 'friend_split' ||
-        t.trip_type === 'personal' ||
-        (t as any).is_friend_split ||
-        lowerName.startsWith('split with ') ||
-        lowerName.startsWith('personal (you)') ||
-        lowerName === 'personal expenses' ||
-        (lowerName === 'personal' && t.trip_type !== 'group') ||
-        (lowerName === 'you (personal)' && t.trip_type !== 'group')
-      ) {
-        return false;
-      }
-      if (seenIds.has(t.id)) return false;
-      seenIds.add(t.id);
-      return true;
-    });
-  }, [trips]);
-
-  const paginatedTrips = useMemo(
-    () => groupTrips.slice(0, visibleCount),
-    [groupTrips, visibleCount]
-  );
-
-  const handleLoadMore = useCallback(() => {
-    if (loadingMore || visibleCount >= groupTrips.length) return;
-    setLoadingMore(true);
-    setTimeout(() => {
-      setVisibleCount(prev => Math.min(prev + PAGE_SIZE, groupTrips.length));
-      setLoadingMore(false);
-    }, 250);
-  }, [loadingMore, visibleCount, groupTrips.length]);
-
   return (
     <View style={[styles.container, { backgroundColor: colors.background }]}>
-      {/* User Greeting Header - Shown for 2 minutes post-login, then automatically disabled */}
-      {showWelcomeGreeting && (
-        <View style={styles.userGreetingHeader}>
-          <View style={{ flex: 1, marginRight: moderateScale(12) }}>
-            <Text style={[styles.greetingSub, { color: colors.textSecondary }]}>WELCOME</Text>
-            <Text
-              style={[styles.greetingName, { color: colors.text }]}
-              numberOfLines={1}
-              adjustsFontSizeToFit={true}
-              minimumFontScale={0.72}
-            >
-              {profile?.full_name?.split(' ')[0] || profile?.name?.split(' ')[0] || user?.email?.split('@')[0] || 'Traveler'}
-            </Text>
-          </View>
-          <TouchableOpacity
-            style={[styles.profileAvatarMini, { backgroundColor: colors.primary, overflow: 'hidden' }]}
-            onPress={() => router.push('/(tabs)/profile')}
-          >
-            {profile?.avatar_url ? (
-              <Image
-                source={{ uri: profile.avatar_url }}
-                style={{ width: '100%', height: '100%' }}
-                resizeMode="cover"
-              />
-            ) : (
-              <Text style={[styles.avatarMiniText, { color: colors.textOnSilver || '#B5504F' }]}>
-                {(profile?.full_name || profile?.name || user?.email || 'U').charAt(0).toUpperCase()}
-              </Text>
-            )}
-          </TouchableOpacity>
-        </View>
-      )}
-
-      {/* Top Banner / Actions */}
-      <View
-        style={[
-          styles.topActions,
-          { paddingTop: showWelcomeGreeting ? moderateScale(6) : moderateScale(14) },
-        ]}
-      >
-        <TouchableOpacity
-          style={styles.createBtnWrapper}
-          activeOpacity={0.88}
-          onPress={() => {
-            setCreateStep('details');
-            setCreatedTrip(null);
-            setNewTripName('');
-            setNewTripImage(null);
-            setNewTripDescription('');
-            setContactSearch('');
-            setGuestNameInput('');
-            setGuestPhoneInput('');
-            setGuestSuccessMsg(null);
-            setErrorMsg(null);
-            setCreateModalVisible(true);
-          }}
-        >
-          <LinearGradient
-            colors={colors.primaryDark ? [colors.primary, colors.primaryDark] : ['#E8ECF2', '#C5CAD3']}
-            start={{ x: 0, y: 0 }}
-            end={{ x: 1, y: 1 }}
-            style={styles.createBtnGradient}
-          >
-            <Ionicons name="add-circle" size={19} color={colors.textOnSilver || '#B5504F'} />
-            <Text style={[styles.createBtnText, { color: colors.textOnSilver || '#B5504F' }]}>New Trip</Text>
-          </LinearGradient>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[
-            styles.joinBtn,
-            { backgroundColor: colors.card, borderColor: colors.border },
-          ]}
-          activeOpacity={0.8}
-          onPress={() => {
-            setInviteCode('');
-            setJoinErrorMsg(null);
-            setJoinModalVisible(true);
-          }}
-        >
-          <Ionicons name="key-outline" size={17} color={colors.primary} />
-          <Text style={[styles.joinBtnText, { color: colors.text }]}>Join via Code</Text>
-        </TouchableOpacity>
-      </View>
-
-      {/* Voice Detection Expense Assistant Widget - Refined Brand Tone */}
-      <TouchableOpacity
-        style={[
-          styles.voiceWidgetCard,
-          {
-            backgroundColor: colors.card,
-            borderColor: colors.border,
-          },
-        ]}
-        onPress={() => setVoiceModalOpen(true)}
-        activeOpacity={0.88}
-      >
-        <View style={styles.voiceWidgetLeft}>
-          <LinearGradient
-            colors={['#F59E0B', '#D97706']}
-            start={{ x: 0, y: 0 }}
-            end={{ x: 1, y: 1 }}
-            style={styles.voiceMicCircle}
-          >
-            <Ionicons name="mic" size={16} color="#FFFFFF" />
-          </LinearGradient>
-          <View style={styles.voiceWidgetTextCol}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              <Text style={[styles.voiceWidgetTitle, { color: colors.text }]}>
-                Quick Voice Log
-              </Text>
-              <View style={[styles.voicePill, { backgroundColor: colors.primaryLight }]}>
-                <Text style={[styles.voicePillText, { color: colors.primary }]}>Instant</Text>
-              </View>
-            </View>
-            <Text style={[styles.voiceWidgetSub, { color: colors.textSecondary }]} numberOfLines={1}>
-              "Dinner in Goa ₹1,200 paid by Rahul"
-            </Text>
-          </View>
-        </View>
-        <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
-      </TouchableOpacity>
-
-      {!user && (
-        <TouchableOpacity
-          style={[
-            styles.offlineBanner,
-            { backgroundColor: colors.primaryLight, borderColor: colors.primary },
-          ]}
-          onPress={() => router.push('/(auth)/login')}
-        >
-          <Ionicons name="cloud-offline-outline" size={18} color={colors.primary} />
-          <Text style={[styles.offlineBannerText, { color: colors.primaryDark }]}>
-            Offline Mode: Trips saved locally. Tap to Sign In and sync.
-          </Text>
-          <Ionicons name="chevron-forward" size={16} color={colors.primary} />
-        </TouchableOpacity>
-      )}
-
-      {/* Trips List (Paginated by 10, single loading indicator) */}
-      <FlatList
-        data={paginatedTrips}
-        keyExtractor={item => item.id}
-        onEndReached={handleLoadMore}
-        onEndReachedThreshold={0.3}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            tintColor={colors.primary}
-            colors={[colors.primary]}
-            onRefresh={async () => {
-              setRefreshing(true);
-              setVisibleCount(PAGE_SIZE);
-              await fetchTrips(user?.id);
-              setRefreshing(false);
-            }}
-          />
-        }
-        contentContainerStyle={styles.listContent}
-        ListEmptyComponent={
-          (!isHydrated || (isLoading && groupTrips.length === 0)) ? (
-            <TripsListSkeleton colors={colors} isDark={isDark} count={4} />
-          ) : (
-            <View style={styles.emptyContainer}>
-              <View style={[styles.emptyIconCircle, { backgroundColor: colors.primaryLight }]}>
-                <Ionicons name="compass-outline" size={32} color={colors.primary} />
-              </View>
-              <Text style={[styles.emptyTitle, { color: colors.text }]}>No trips yet</Text>
-              <Text style={[styles.emptySubtitle, { color: colors.textSecondary }]}>
-                Create a trip to split expenses and track balances effortlessly.
-              </Text>
-            </View>
-          )
-        }
-        ListFooterComponent={
-          visibleCount < groupTrips.length ? (
-            <View style={styles.paginationFooter}>
-              {loadingMore ? (
-                <View style={styles.footerLoadingRow}>
-                  <ActivityIndicator size="small" color={colors.primary} />
-                  <Text style={[styles.footerLoadingText, { color: colors.textSecondary }]}>
-                    Loading more trips...
-                  </Text>
-                </View>
-              ) : (
-                <TouchableOpacity
-                  style={[
-                    styles.loadMoreBtn,
-                    { backgroundColor: colors.card, borderColor: colors.border },
-                  ]}
-                  onPress={handleLoadMore}
-                >
-                  <Text style={[styles.loadMoreBtnText, { color: colors.primary }]}>
-                    Load More Trips ({paginatedTrips.length} of {groupTrips.length})
-                  </Text>
-                </TouchableOpacity>
-              )}
-            </View>
-          ) : groupTrips.length > 0 ? (
-            <View style={styles.paginationFooter}>
-              <Text style={{ fontSize: 12, color: colors.textMuted }}>
-                Showing {paginatedTrips.length} of {groupTrips.length} trips
-              </Text>
-            </View>
-          ) : null
-        }
-        renderItem={({ item, index }) => {
-          const isOpeningThisTrip = openingTripId === item.id;
-          const isFirst = index === 0;
-          const isLast = index === paginatedTrips.length - 1;
-
-          return (
-            <View
-              style={[
-                styles.tripRowContainer,
-                {
-                  backgroundColor: colors.card,
-                  borderColor: colors.border,
-                  borderTopLeftRadius: isFirst ? 13 : 0,
-                  borderTopRightRadius: isFirst ? 13 : 0,
-                  borderBottomLeftRadius: isLast ? 13 : 0,
-                  borderBottomRightRadius: isLast ? 13 : 0,
-                  borderTopWidth: isFirst ? 1.1 : 0,
-                  borderBottomWidth: isLast ? 1.1 : 0,
-                  borderLeftWidth: 1.1,
-                  borderRightWidth: 1.1,
-                },
-              ]}
-            >
-              <TouchableOpacity
-                activeOpacity={0.7}
-                disabled={Boolean(openingTripId)}
-                style={[
-                  styles.tripRow,
-                  {
-                    opacity: openingTripId && !isOpeningThisTrip ? 0.6 : 1,
-                  },
-                ]}
-                onPress={() => handleOpenTrip(item.id)}
-              >
-                <TripCoverBadge
-                  imageUrl={item.image_url}
-                  size={38}
-                  borderRadius={10}
-                  style={styles.tripBadge}
-                  fallbackEmoji="🌴"
-                />
-
-                <View style={styles.tripInfo}>
-                  <Text style={[styles.tripName, { color: colors.text }]} numberOfLines={1}>
-                    {item.name}
-                  </Text>
-                  <View style={styles.tripSubRow}>
-                    <Ionicons name="calendar-outline" size={11} color={colors.textMuted} style={{ marginRight: 4 }} />
-                    <Text style={[styles.tripDates, { color: colors.textSecondary }]} numberOfLines={1}>
-                      {item.start_date ? `${item.start_date}${item.end_date ? ` • ${item.end_date}` : ''}` : 'Ongoing trip'}
-                    </Text>
-                  </View>
-                </View>
-
-                <View style={styles.tripRightCol}>
-                  {isOpeningThisTrip ? (
-                    <ActivityIndicator size="small" color={colors.primary} />
-                  ) : (
-                    <View style={styles.tripStatusChevronRow}>
-                      {(item.status || 'active') === 'active' && (
-                        <TouchableOpacity
-                          style={[
-                            styles.quickAddBtn,
-                            {
-                              backgroundColor: colors.primaryLight,
-                              borderColor: isDark ? 'rgba(129, 140, 248, 0.3)' : 'rgba(99, 102, 241, 0.2)',
-                            },
-                          ]}
-                          onPress={(e) => {
-                            e.stopPropagation();
-                            router.push({
-                              pathname: '/trip/[id]/add',
-                              params: { id: item.id },
-                            });
-                          }}
-                          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                          activeOpacity={0.7}
-                        >
-                          <Ionicons name="add" size={15} color={colors.primary} />
-                        </TouchableOpacity>
-                      )}
-                      <Ionicons name="chevron-forward" size={15} color={colors.textMuted} style={{ marginLeft: 3 }} />
-                    </View>
-                  )}
-                </View>
-              </TouchableOpacity>
-              {!isLast && (
-                <View style={[styles.rowDivider, { backgroundColor: colors.border }]} />
-              )}
-            </View>
-          );
-        }}
-      />
+      <ExpenseDirectory create={k=>{
+        setKind(k);
+        setCreateStep('details');
+        setCreatedTrip(null);
+        setNewTripName('');
+        setNewTripImage(null);
+        setNewTripDescription('');
+        setNewTripBudget('');
+        setContactSearch('');
+        setGuestNameInput('');
+        setGuestPhoneInput('');
+        setGuestSuccessMsg(null);
+        setErrorMsg(null);
+        setCreateModalVisible(true);
+      }} join={()=>{setInviteCode('');setJoinErrorMsg(null);setJoinModalVisible(true);}}/>
 
       {/* Create Trip Stepper Modal */}
       {createModalVisible && (
@@ -740,7 +382,7 @@ export default function MyTripsScreen() {
           maxHeight="94%"
           defaultHeight={createStep === 'members' ? '88%' : undefined}
           initialHeight={createStep === 'members' ? '88%' : undefined}
-          sheetStyle={{
+          sheetStyle={{ maxWidth: 640, alignSelf: 'center', width: '100%',
             backgroundColor: colors.card,
             borderTopColor: colors.border,
             height: createStep === 'members' ? '88%' : undefined,
@@ -805,7 +447,7 @@ export default function MyTripsScreen() {
                       createStep === 'details' && { color: colors.primary, fontWeight: '700' },
                     ]}
                   >
-                    1. Trip Details
+                    1. {label} Details
                   </Text>
                   <Text
                     style={[
@@ -826,9 +468,9 @@ export default function MyTripsScreen() {
                   showsVerticalScrollIndicator={false}
                   contentContainerStyle={{ paddingBottom: 16 }}
                 >
-                  <Text style={[styles.modalTitle, { color: colors.text }]}>Create New Trip</Text>
+                  <Text style={[styles.modalTitle, { color: colors.text }]}>Create New {label}</Text>
                   <Text style={[styles.modalDesc, { color: colors.textSecondary }]}>
-                    Enter a trip name (e.g. "Goa Vacation", "Manali Roadtrip"). In the next step, you can add members from your contacts!
+                    {kind === 'group' ? 'Add members once, then plan trips together.' : 'Give this trip a name, then add the people going.'}
                   </Text>
 
                   {errorMsg && (
@@ -837,7 +479,7 @@ export default function MyTripsScreen() {
                     </View>
                   )}
 
-                  <Text style={[styles.modalLabel, { color: colors.textSecondary }]}>Trip Name *</Text>
+                  <Text style={[styles.modalLabel, { color: colors.textSecondary }]}>{label} Name *</Text>
                   <TextInput
                     style={[
                       styles.modalInput,
@@ -857,7 +499,7 @@ export default function MyTripsScreen() {
                   />
 
                   <Text style={[styles.modalLabel, { color: colors.textSecondary, marginTop: 8 }]}>
-                    Trip Cover Image / Icon (Optional)
+                    {label} Cover Image / Icon (Optional)
                   </Text>
 
                   {newTripImage ? (
@@ -870,10 +512,10 @@ export default function MyTripsScreen() {
                       {newTripImage.startsWith('emoji:') ? (
                         <Text style={{ fontSize: 32 }}>{newTripImage.replace('emoji:', '')}</Text>
                       ) : (
-                        <Image source={{ uri: newTripImage }} style={styles.previewThumb} />
+                        <PrivateImage source={{ uri: newTripImage }} style={styles.previewThumb} />
                       )}
                       <View style={{ flex: 1, marginLeft: 10 }}>
-                        <Text style={[styles.previewLabel, { color: colors.text }]}>Selected Trip Cover</Text>
+                        <Text style={[styles.previewLabel, { color: colors.text }]}>Selected {label} Cover</Text>
                         <Text style={[styles.previewSub, { color: colors.textSecondary }]}>
                           Will appear on trip & chat headers
                         </Text>
@@ -990,7 +632,7 @@ export default function MyTripsScreen() {
                   <View style={styles.step2HeaderRow}>
                     <Text style={[styles.modalTitle, { color: colors.text }]}>Add Members</Text>
                     <Text style={[styles.modalDesc, { color: colors.textSecondary }]} numberOfLines={1}>
-                      Trip "{createdTrip?.name || newTripName}" created! Add companions from contacts.
+                      {label} "{createdTrip?.name || newTripName}" created! Add companions from contacts.
                     </Text>
                   </View>
 
@@ -1100,7 +742,7 @@ export default function MyTripsScreen() {
                     {/* Added Members Chips Row */}
                     <View style={{ marginBottom: 12 }}>
                       <Text style={[styles.sectionHeading, { color: colors.primary, marginBottom: 8 }]}>
-                        TRIP MEMBERS ({createdTripMembers.length})
+                        {label.toUpperCase()} MEMBERS ({createdTripMembers.length})
                       </Text>
                       <View style={styles.membersChipContainer}>
                         {createdTripMembers.map((m, idx) => (
@@ -1168,7 +810,7 @@ export default function MyTripsScreen() {
                       )}
                     </View>
 
-                    {contacts.length === 0 && !contactsLoading && (
+                    {!hasPermission && !contactsLoading && (
                       <TouchableOpacity
                         style={[
                           styles.importContactsBtn,
@@ -1178,7 +820,7 @@ export default function MyTripsScreen() {
                             marginBottom: 12,
                           },
                         ]}
-                        onPress={() => initContacts()}
+                        onPress={() => initContacts(true)}
                       >
                         <Ionicons name="book-outline" size={18} color={colors.primary} />
                         <Text style={[styles.importContactsText, { color: colors.primary }]}>
@@ -1312,7 +954,7 @@ export default function MyTripsScreen() {
                     >
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                         <Ionicons name="checkmark-circle" size={18} color={colors.textOnSilver || '#B5504F'} />
-                        <Text style={[styles.submitBtnText, { color: colors.textOnSilver || '#B5504F' }]}>Done & Open Trip</Text>
+                        <Text style={[styles.submitBtnText, { color: colors.textOnSilver || '#B5504F' }]}>Done & Open {label}</Text>
                       </View>
                     </TouchableOpacity>
                   </View>
@@ -1330,7 +972,7 @@ export default function MyTripsScreen() {
             setJoinErrorMsg(null);
           }}
           maxHeight="85%"
-          sheetStyle={{
+          sheetStyle={{ maxWidth: 640, alignSelf: 'center', width: '100%',
             backgroundColor: colors.card,
             borderTopColor: colors.border,
             paddingBottom: Math.max(insets.bottom, 24) + 16,

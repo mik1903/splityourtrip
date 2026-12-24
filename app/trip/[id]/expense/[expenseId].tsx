@@ -1,3 +1,5 @@
+import PrivateImage, {openPrivateMedia} from '../../../../src/components/PrivateImage';
+import { ledgerKind } from '../../../../src/services/tripIdentity';
 import React, { useEffect, useState, useMemo, useCallback } from 'react';
 import {
   View,
@@ -32,6 +34,7 @@ import { useAuthStore } from '../../../../src/features/auth/useAuthStore';
 import { useTheme } from '../../../../src/theme/useThemeStore';
 import { useResponsive } from '../../../../src/theme/responsive';
 import { AppStorage } from '../../../../src/lib/storage';
+import { equalInputs, inputPaise, splitExact } from '../../../../src/services/split';
 import { formatCurrencyAmount, getCurrencyInfo } from '../../../../src/services/currency';
 import { PaymentMode, SplitType, TripMember } from '../../../../src/types/database';
 import { ChangeEntityModal, SelectedEntity } from '../../../../src/components/ChangeEntityModal';
@@ -164,7 +167,7 @@ export default function BillDetailScreen() {
       setSelectedImagePreview(url);
       return;
     }
-    Linking.openURL(url).catch(() => {
+    openPrivateMedia(url).catch(() => {
       Alert.alert('File', 'Unable to open file preview on this device.');
     });
   };
@@ -265,7 +268,7 @@ export default function BillDetailScreen() {
       const initialPayer = tripMembers.find(
         m => m.id === expense.paid_by || (m.profile_id && m.profile_id === expense.paid_by)
       );
-      setEditPaidBy(initialPayer?.id || expense.paid_by || myMember?.id || '');
+      setEditPaidBy(initialPayer?.id || '');
       setEditSplitType((expense.split_type as SplitType) || 'equal');
 
       const splits = Array.isArray(expense.splits) ? expense.splits : [];
@@ -279,7 +282,7 @@ export default function BillDetailScreen() {
         });
         setEditCustomAmounts(customMap);
       } else {
-        setEditParticipants(tripMembers.map(m => m.id));
+        setEditParticipants(expense.allocationIssue ? [] : tripMembers.map(m => m.id));
       }
 
       const effectiveAttachment =
@@ -317,12 +320,7 @@ export default function BillDetailScreen() {
 
   const payerMember = useMemo(() => {
     if (!expense) return null;
-    // 1. If explicit payerName exists, match member by display name
-    if (expense.payerName) {
-      const pLower = expense.payerName.trim().toLowerCase();
-      const byName = tripMembers.find(m => m.display_name.trim().toLowerCase() === pLower);
-      if (byName) return byName;
-    }
+    if (expense.allocationIssue === 'payer') return null;
     // 2. Direct ID match
     const byId = tripMembers.find(m => m.id === expense.paid_by);
     if (byId) return byId;
@@ -391,12 +389,13 @@ export default function BillDetailScreen() {
     }
   };
 
+  const editEqualAmounts = equalInputs(inputPaise(editAmountRupees) || 0, editParticipants);
   const handleSaveChanges = async () => {
     if (!canEdit || !expense || !tripId) return;
     Keyboard.dismiss();
 
-    const floatAmount = parseFloat(editAmountRupees);
-    if (isNaN(floatAmount) || floatAmount <= 0) {
+    const amountPaise = inputPaise(editAmountRupees);
+    if (!Number.isSafeInteger(amountPaise) || amountPaise <= 0) {
       setErrorMsg('Please enter a valid amount greater than 0.');
       return;
     }
@@ -404,29 +403,30 @@ export default function BillDetailScreen() {
       setErrorMsg('Please enter a description.');
       return;
     }
+    if (!tripMembers.some(m => m.id === editPaidBy)) {
+      setErrorMsg('Select the member who paid before saving.');
+      return;
+    }
+    if (editParticipants.some(id => !tripMembers.some(m => m.id === id))) {
+      setErrorMsg('Confirm the split participants before saving.');
+      return;
+    }
     if (editParticipants.length === 0) {
       setErrorMsg('Please select at least one participant.');
       return;
     }
 
-    const amountPaise = Math.round(floatAmount * 100);
+
     let customSplitsPayload: Array<{ memberId: string; shareAmount: number }> | undefined;
 
-    if (editSplitType === 'custom') {
-      const totalAllocated = editParticipants.reduce((sum, mId) => {
-        const val = parseFloat(editCustomAmounts[mId] || '0');
-        return sum + (isNaN(val) ? 0 : val);
-      }, 0);
-      if (Math.abs(totalAllocated - floatAmount) > 0.05) {
-        setErrorMsg(
-          `Custom split total (${currencyInfo.symbol}${totalAllocated.toFixed(2)}) must equal bill total (${currencyInfo.symbol}${floatAmount.toFixed(2)}).`
-        );
+    if (editSplitType !== 'equal') {
+      customSplitsPayload = editParticipants.map(memberId => ({
+        memberId, shareAmount: inputPaise(editCustomAmounts[memberId] ?? ''),
+      }));
+      if (!splitExact(customSplitsPayload, amountPaise).valid) {
+        setErrorMsg(`Enter non-negative shares with up to two decimals totaling ${formatCurrencyAmount(amountPaise, currencyCode)}.`);
         return;
       }
-      customSplitsPayload = editParticipants.map(mId => ({
-        memberId: mId,
-        shareAmount: Math.round((parseFloat(editCustomAmounts[mId] || '0') || 0) * 100),
-      }));
     }
 
     setSaving(true);
@@ -647,8 +647,7 @@ export default function BillDetailScreen() {
     : 'Recent';
 
   const isFriendSplitTrip =
-    currentTrip?.trip_type === 'friend_split' ||
-    currentTrip?.name?.toLowerCase().startsWith('split with ');
+    ledgerKind(currentTrip) === 'friend_split';
 
   const isPaused = Boolean(expense.is_paused || expense.status === 'paused' || expense.is_disputed);
 
@@ -1048,7 +1047,7 @@ export default function BillDetailScreen() {
                           android: `geo:0,0?q=${lat},${lng}(${label})`,
                           default: `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`,
                         });
-                        if (url) Linking.openURL(url).catch(() => {});
+                        if (url) openPrivateMedia(url).catch(() => {});
                       }}
                     >
                       <Ionicons name="map-outline" size={14} color={colors.textOnSilver || '#B5504F'} />
@@ -1098,7 +1097,7 @@ export default function BillDetailScreen() {
                         onPress={() => setSelectedImagePreview(effectiveAttachmentUri)}
                         style={styles.attachmentImageContainer}
                       >
-                        <Image
+                        <PrivateImage
                           source={{ uri: effectiveAttachmentUri }}
                           style={styles.attachmentViewImage}
                           resizeMode="cover"
@@ -1189,7 +1188,7 @@ export default function BillDetailScreen() {
                     )}
                 </View>
                 <Text style={[styles.payerSub, { color: colors.textSecondary }]} numberOfLines={1}>
-                  Paid full bill via {(expense.payment_mode || 'UPI').toUpperCase()}
+                  {expense.allocationIssue ? 'Excluded from balances' : `Paid full bill via ${(expense.payment_mode || 'UPI').toUpperCase()}`}
                 </Text>
               </View>
               <Text
@@ -1300,7 +1299,7 @@ export default function BillDetailScreen() {
                     )}
                   </View>
                   <Text style={[styles.splitShareSub, { color: colors.textSecondary }]} numberOfLines={2}>
-                    {sp.isPayer ? 'Included in bill' : `Owes share to ${payerMember?.display_name || expense.payerName || 'Payer'}`}
+                    {expense.allocationIssue ? 'Share unconfirmed' : sp.isPayer ? 'Included in bill' : `Owes share to ${payerMember?.display_name || expense.payerName || 'Payer'}`}
                   </Text>
                 </View>
 
@@ -1444,13 +1443,7 @@ export default function BillDetailScreen() {
             onChangeText={val => {
               setEditAmountRupees(val);
               if (editSplitType === 'custom' && editParticipants.length > 0) {
-                const num = parseFloat(val) || 0;
-                const per = (num / editParticipants.length).toFixed(2);
-                const nextMap: Record<string, string> = {};
-                editParticipants.forEach(pId => {
-                  nextMap[pId] = per;
-                });
-                setEditCustomAmounts(nextMap);
+                setEditCustomAmounts(equalInputs(inputPaise(val) || 0, editParticipants));
               }
             }}
             placeholder="0.00"
@@ -1691,7 +1684,7 @@ export default function BillDetailScreen() {
               ]}
             >
               {editAttachmentType === 'image' || !editAttachmentType || !editAttachmentType.match(/pdf|doc/i) ? (
-                <Image source={{ uri: editAttachmentUrl }} style={styles.attachmentThumbImage} resizeMode="cover" />
+                <PrivateImage source={{ uri: editAttachmentUrl }} style={styles.attachmentThumbImage} resizeMode="cover" />
               ) : (
                 <View style={[styles.attachmentDocIcon, { backgroundColor: colors.dangerBg }]}>
                   <Ionicons
@@ -1792,11 +1785,7 @@ export default function BillDetailScreen() {
           <View style={{ marginTop: 6 }}>
             {tripMembers.map(m => {
               const selected = editParticipants.includes(m.id);
-              const parsedTotal = parseFloat(editAmountRupees) || 0;
-              const eqShare =
-                selected && editParticipants.length > 0 && parsedTotal > 0
-                  ? (parsedTotal / editParticipants.length).toFixed(2)
-                  : '0.00';
+              const eqShare = inputPaise(editEqualAmounts[m.id] ?? '');
 
               return (
                 <View
@@ -1826,7 +1815,7 @@ export default function BillDetailScreen() {
                   {selected && (
                     editSplitType === 'equal' ? (
                       <Text style={{ color: colors.textSecondary, fontWeight: '700' }}>
-                        {currencyInfo.symbol}{eqShare}
+                        {formatCurrencyAmount(eqShare, currencyCode)}
                       </Text>
                     ) : (
                       <TextInput
@@ -1843,7 +1832,7 @@ export default function BillDetailScreen() {
                         onChangeText={v =>
                           setEditCustomAmounts(prev => ({
                             ...prev,
-                            [m.id]: v.replace(/[^0-9.]/g, ''),
+                            [m.id]: v,
                           }))
                         }
                         placeholder="0.00"
@@ -1907,7 +1896,7 @@ export default function BillDetailScreen() {
             >
               <Ionicons name="close" size={26} color="#FFFFFF" />
             </TouchableOpacity>
-            <Image
+            <PrivateImage
               source={{ uri: selectedImagePreview }}
               style={styles.fullscreenModalImage}
               resizeMode="contain"

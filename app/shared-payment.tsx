@@ -1,3 +1,5 @@
+import PrivateImage from '../src/components/PrivateImage';
+import { inputPaise } from '../src/services/split';
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   View,
@@ -82,9 +84,7 @@ export default function SharedPaymentScreen() {
     receiverName?: string;
     detectedApp?: string;
     upiTxnId?: string;
-    alternativeAmount?: string;
-    rupeeOcrMisread?: string;
-    rupeeOcrReason?: string;
+    ocrAttempted?: string;
   }>();
   const [imageUri, setImageUri] = useState<string | null>(params.imageUri || null);
   const [sharedText, setSharedText] = useState<string | null>(params.sharedText || null);
@@ -98,15 +98,6 @@ export default function SharedPaymentScreen() {
     'super.money' | 'gpay' | 'phonepe' | 'paytm' | 'cred' | 'bhim' | 'navi' | 'amazon_pay' | 'whatsapp' | 'unknown'
   >('unknown');
   const [amountRupees, setAmountRupees] = useState(params.amount || '');
-  const [alternativeAmount, setAlternativeAmount] = useState<string | null>(
-    (params.alternativeAmount as string) || null
-  );
-  const [rupeeOcrMisread, setRupeeOcrMisread] = useState<boolean>(
-    params.rupeeOcrMisread === 'true'
-  );
-  const [rupeeOcrReason, setRupeeOcrReason] = useState<string>(
-    (params.rupeeOcrReason as string) || ''
-  );
   const [receiverName, setReceiverName] = useState(params.receiverName || '');
   const [description, setDescription] = useState(params.description || '');
   const [upiTxnId, setUpiTxnId] = useState(params.upiTxnId || '');
@@ -268,12 +259,10 @@ export default function SharedPaymentScreen() {
         setSharedText(currentText);
       }
 
-      // If amount was already scanned & extracted (e.g. from BillScannerModal), don't re-run OCR!
-      if (params.amount) {
-        setAmountRupees(params.amount);
-        if (params.alternativeAmount) setAlternativeAmount(params.alternativeAmount as string);
-        if (params.rupeeOcrMisread !== undefined) setRupeeOcrMisread(params.rupeeOcrMisread === 'true');
-        if (params.rupeeOcrReason) setRupeeOcrReason(params.rupeeOcrReason as string);
+      // If already scanned in BillScannerModal (with or without a detected amount), don't re-run OCR!
+      if (params.amount || params.ocrAttempted === '1') {
+        if (params.amount) setAmountRupees(params.amount);
+        else setShowEditFields(true);
         if (params.description) setDescription(params.description);
         if (params.category) setSuggestedCategory(params.category);
         if (params.receiverName) setReceiverName(params.receiverName);
@@ -289,34 +278,24 @@ export default function SharedPaymentScreen() {
       }
     }
     checkIncoming();
-  }, [params.imageUri, params.sharedText, params.amount, params.alternativeAmount, params.rupeeOcrMisread]);
+  }, [params.imageUri, params.sharedText, params.amount, params.detectedApp]);
 
   const applyParsedPayment = (parsed: any) => {
-    setDetectedApp(parsed.app);
+    setDetectedApp(parsed.app || 'unknown');
+    setReceiverName(parsed.receiverName || '');
+    setUpiTxnId(parsed.upiTxnId || '');
+    setShowEditFields(!parsed.amountPaise);
+    if (!parsed.amountPaise) setAmountRupees('');
     if (parsed.amountPaise) {
       const rupees = parsed.amountPaise / 100;
       setAmountRupees(rupees % 1 === 0 ? rupees.toString() : rupees.toFixed(2));
     }
-    if (parsed.alternativeAmountPaise) {
-      const altRupees = parsed.alternativeAmountPaise / 100;
-      setAlternativeAmount(altRupees % 1 === 0 ? altRupees.toString() : altRupees.toFixed(2));
-    }
-    if (parsed.rupeeOcrMisreadDetected !== undefined) {
-      setRupeeOcrMisread(Boolean(parsed.rupeeOcrMisreadDetected));
-    }
-    if (parsed.rupeeOcrReason) {
-      setRupeeOcrReason(parsed.rupeeOcrReason);
-    }
     if (parsed.receiverName) {
-      setReceiverName(parsed.receiverName);
       setDescription(`Payment to ${parsed.receiverName}`);
     } else if (parsed.app === 'super.money') {
       setDescription('Payment via super.money');
     } else {
       setDescription('UPI Payment');
-    }
-    if (parsed.upiTxnId) {
-      setUpiTxnId(parsed.upiTxnId);
     }
     if (parsed.suggestedCategory) {
       setSuggestedCategory(parsed.suggestedCategory);
@@ -328,7 +307,12 @@ export default function SharedPaymentScreen() {
     try {
       setIsScanning(true);
       setScanError(null);
-      const result = await extractPaymentFromScreenshot(uri, extraText || sharedText);
+      setAmountRupees('');
+      setDetectedApp('unknown');
+      setReceiverName('');
+      setUpiTxnId('');
+      setSharedText(extraText || null);
+      const result = await extractPaymentFromScreenshot(uri, extraText);
       applyParsedPayment(result.parsed);
     } catch (e: any) {
       console.log('Error scanning receipt:', e);
@@ -832,23 +816,7 @@ export default function SharedPaymentScreen() {
   };
 
   const badge = getAppBadgeColor(detectedApp);
-
-  const effectiveAltAmount =
-    alternativeAmount ||
-    (amountRupees.startsWith('7') &&
-    parseFloat(amountRupees) >= 710 &&
-    parseFloat(amountRupees.slice(1)) >= 10
-      ? amountRupees.slice(1)
-      : null);
-
-  const handleToggleRupeeOcrAmount = () => {
-    if (!effectiveAltAmount) return;
-    const current = amountRupees;
-    const next = effectiveAltAmount;
-    setAmountRupees(next);
-    setAlternativeAmount(current);
-    setRupeeOcrMisread(prev => !prev);
-  };
+  const hasAmount = inputPaise(amountRupees) > 0;
 
   return (
     <KeyboardAvoidingView
@@ -921,7 +889,7 @@ export default function SharedPaymentScreen() {
               {/* Top Row: Thumbnail + App Badge + Amount */}
               <View style={styles.receiptTopRow}>
                 {imageUri ? (
-                  <Image source={{ uri: imageUri }} style={styles.thumbnail} />
+                  <PrivateImage source={{ uri: imageUri }} style={styles.thumbnail} />
                 ) : (
                   <View style={[styles.thumbnailPlaceholder, { backgroundColor: colors.inputBackground }]}>
                     <Ionicons name="receipt-outline" size={32} color={colors.textSecondary} />
@@ -957,47 +925,19 @@ export default function SharedPaymentScreen() {
                     adjustsFontSizeToFit
                     minimumFontScale={0.72}
                   >
-                    {amountRupees && !isNaN(parseFloat(amountRupees))
-                      ? formatCurrencyAmount(Math.round(parseFloat(amountRupees) * 100), 'INR')
+                    {hasAmount
+                      ? formatCurrencyAmount(inputPaise(amountRupees), 'INR')
                       : '₹ --'}
                   </Text>
 
-                  {effectiveAltAmount ? (
-                    <TouchableOpacity
-                      style={[
-                        styles.rupeeOcrChip,
-                        {
-                          backgroundColor: isDark ? 'rgba(245, 158, 11, 0.15)' : '#FEF3C7',
-                          borderColor: isDark ? 'rgba(245, 158, 11, 0.35)' : '#FDE68A',
-                        },
-                      ]}
-                      onPress={handleToggleRupeeOcrAmount}
-                      activeOpacity={0.75}
-                    >
-                      <Ionicons name="sparkles" size={14} color="#D97706" />
-                      <View style={{ flex: 1 }}>
-                        <Text style={[styles.rupeeOcrChipTitle, { color: isDark ? '#FCD34D' : '#92400E' }]}>
-                          {rupeeOcrMisread
-                            ? `✨ AI Auto-corrected to ₹${amountRupees}`
-                            : `Did the ₹ symbol scan as 7?`}
-                        </Text>
-                        <Text style={[styles.rupeeOcrChipSubtitle, { color: isDark ? '#FDE68A' : '#B45309' }]}>
-                          {rupeeOcrMisread
-                            ? `Rupee symbol (₹) detected from "${effectiveAltAmount}" • Tap to revert to ₹${effectiveAltAmount}`
-                            : `Tap to switch to ₹${effectiveAltAmount}`}
-                        </Text>
-                      </View>
-                      <Ionicons name="swap-horizontal" size={16} color="#D97706" />
-                    </TouchableOpacity>
-                  ) : null}
 
-                  {receiverName ? (
+                  {receiverName && hasAmount ? (
                     <Text style={[styles.detectedReceiver, { color: colors.textSecondary }]} numberOfLines={1}>
                       Paid to <Text style={{ fontWeight: '700', color: colors.text }}>{receiverName}</Text>
                     </Text>
                   ) : (
                     <Text style={[styles.detectedReceiver, { color: colors.textSecondary }]}>
-                      UPI Payment
+                      {detectedApp === 'unknown' ? 'Bill / Receipt' : 'UPI Payment'}
                     </Text>
                   )}
 
@@ -1035,9 +975,9 @@ export default function SharedPaymentScreen() {
               <View style={[styles.cardDivider, { backgroundColor: colors.border }]} />
               <View style={styles.cardActionRow}>
                 <View style={styles.detectedTag}>
-                  <Ionicons name="checkmark-circle" size={16} color={colors.success} />
-                  <Text style={[styles.detectedTagText, { color: colors.success }]}>
-                    Auto-detected & Ready to Link
+                  <Ionicons name={hasAmount ? 'checkmark-circle' : 'alert-circle'} size={16} color={hasAmount ? colors.success : colors.danger} />
+                  <Text style={[styles.detectedTagText, { color: hasAmount ? colors.success : colors.danger }]}>
+                    {hasAmount ? 'Review amount before linking' : 'Enter a valid amount'}
                   </Text>
                 </View>
 
@@ -1070,36 +1010,6 @@ export default function SharedPaymentScreen() {
                     keyboardType="numeric"
                   />
 
-                  {effectiveAltAmount ? (
-                    <TouchableOpacity
-                      style={[
-                        styles.rupeeOcrChip,
-                        {
-                          backgroundColor: isDark ? 'rgba(245, 158, 11, 0.15)' : '#FEF3C7',
-                          borderColor: isDark ? 'rgba(245, 158, 11, 0.35)' : '#FDE68A',
-                          marginTop: 6,
-                          marginBottom: 8,
-                        },
-                      ]}
-                      onPress={handleToggleRupeeOcrAmount}
-                      activeOpacity={0.75}
-                    >
-                      <Ionicons name="sparkles" size={14} color="#D97706" />
-                      <View style={{ flex: 1 }}>
-                        <Text style={[styles.rupeeOcrChipTitle, { color: isDark ? '#FCD34D' : '#92400E' }]}>
-                          {rupeeOcrMisread
-                            ? `✨ AI Auto-corrected to ₹${amountRupees}`
-                            : `Did the ₹ symbol scan as 7?`}
-                        </Text>
-                        <Text style={[styles.rupeeOcrChipSubtitle, { color: isDark ? '#FDE68A' : '#B45309' }]}>
-                          {rupeeOcrMisread
-                            ? `Rupee symbol (₹) detected from "${effectiveAltAmount}" • Tap to revert to ₹${effectiveAltAmount}`
-                            : `Tap to switch to ₹${effectiveAltAmount}`}
-                        </Text>
-                      </View>
-                      <Ionicons name="swap-horizontal" size={16} color="#D97706" />
-                    </TouchableOpacity>
-                  ) : null}
 
                   <Text style={[styles.inputLabel, { color: colors.textSecondary }]}>Paid To / Receiver</Text>
                   <TextInput
@@ -1491,22 +1401,16 @@ export default function SharedPaymentScreen() {
           if (result.imageUri) {
             setImageUri(result.imageUri);
           }
-          if (result.amount) {
-            setAmountRupees(result.amount);
-          }
-          if (result.alternativeAmount) {
-            setAlternativeAmount(result.alternativeAmount);
-            setRupeeOcrMisread(Boolean(result.rupeeOcrMisread));
-            setRupeeOcrReason(result.rupeeOcrReason || '');
-          }
+          setAmountRupees(result.amount || '');
+          setReceiverName(result.receiverName || '');
+          setUpiTxnId(result.upiTxnId || '');
+          setSharedText(null);
+          setShowEditFields(!result.amount);
           if (result.description) {
             setDescription(result.description);
           }
           if (result.category) {
             setSuggestedCategory(result.category);
-          }
-          if (result.upiTxnId) {
-            setUpiTxnId(result.upiTxnId);
           }
           if (result.detectedApp) {
             setDetectedApp(result.detectedApp as any);
@@ -1889,25 +1793,5 @@ const styles = StyleSheet.create({
   },
   emptyText: {
     fontSize: 13,
-  },
-  rupeeOcrChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 12,
-    borderWidth: 1,
-    marginTop: 8,
-    marginBottom: 4,
-  },
-  rupeeOcrChipTitle: {
-    fontSize: 12,
-    fontWeight: '700',
-  },
-  rupeeOcrChipSubtitle: {
-    fontSize: 11,
-    fontWeight: '500',
-    marginTop: 1,
   },
 });

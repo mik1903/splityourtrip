@@ -1,4 +1,5 @@
 import { AppState, Platform } from 'react-native';
+import {accountEpoch,accountId,onAccountChange} from '../lib/accountScope';
 import { AppStorage } from '../lib/storage';
 import { supabase, isSupabaseConfigured, supabaseAnonKey, supabaseUrl } from '../lib/supabase';
 import {
@@ -64,6 +65,14 @@ class ChatOutboxManager {
   private isInitialized = false;
 
   constructor() {
+    onAccountChange(()=>{
+      this.stopRetryHeartbeat();
+      this.queue=[];
+      this.notifyListeners();
+      if(accountId())void this.loadQueue().then(()=>{
+        if(this.queue.length){this.ensureRetryHeartbeat();void this.processQueue()}
+      });
+    });
     this.init();
   }
 
@@ -150,7 +159,8 @@ class ChatOutboxManager {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          this.queue = parsed;
+          this.queue = [...this.queue,...parsed.filter((item:OutboxMessageItem)=>
+            item.senderId===accountId()&&!this.queue.some(existing=>existing.id===item.id))];
           this.notifyListeners();
         }
       }
@@ -210,6 +220,7 @@ class ChatOutboxManager {
    * Adds an outgoing message to the persistent outbox and triggers immediate queue processing
    */
   public async enqueue(item: OutboxMessageItem): Promise<void> {
+    if(!accountId()||item.senderId!==accountId())return;
     const existingIndex = this.queue.findIndex(i => i.id === item.id);
     if (existingIndex >= 0) {
       this.queue[existingIndex] = { ...this.queue[existingIndex], ...item };
@@ -261,6 +272,7 @@ class ChatOutboxManager {
   public async processQueue(): Promise<void> {
     if (this.isProcessing || this.queue.length === 0) return;
     this.isProcessing = true;
+    const epoch=accountEpoch();
 
     try {
       // Sort oldest first
@@ -269,6 +281,7 @@ class ChatOutboxManager {
       );
 
       for (const item of sortedQueue) {
+        if(epoch!==accountEpoch()||item.senderId!==accountId())return;
         // Find fresh state in queue
         const currentItem = this.queue.find(i => i.id === item.id);
         if (!currentItem || currentItem.status === 'sent') continue;
@@ -318,6 +331,7 @@ class ChatOutboxManager {
         }
 
         // If message has media, require remoteUrl before committing to remote database
+        if(epoch!==accountEpoch())return;
         if (currentItem.mediaData && !currentItem.mediaData.remoteUrl) {
           // Media has not finished cloud upload yet. Keep in queued status and retry when network is available.
           currentItem.status = 'queued';
@@ -367,6 +381,7 @@ class ChatOutboxManager {
               created_at: currentItem.createdAt,
             });
 
+            if(epoch!==accountEpoch())return;
             if (insertErr) {
               const isNetworkError =
                 insertErr.message?.includes('Network') ||
@@ -415,6 +430,7 @@ class ChatOutboxManager {
           }
 
           // 3. Success! Mark sent and remove from outbox
+          if(epoch!==accountEpoch())return;
           currentItem.status = 'sent';
           this.sentCallbacks.forEach(cb => {
             try {

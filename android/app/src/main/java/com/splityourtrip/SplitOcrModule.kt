@@ -31,6 +31,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.util.concurrent.Executors
 
 class SplitOcrModule(private val reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext), ActivityEventListener {
@@ -188,6 +189,7 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
     private val recognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
+    private val ocrExecutor = Executors.newSingleThreadExecutor()
 
     init {
         instance = this
@@ -208,6 +210,12 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
 
     override fun initialize() {
         super.initialize()
+        // Pre-warm ML Kit text recognizer off the JS/UI thread to eliminate first-scan cold start
+        ocrExecutor.execute {
+            try {
+                recognizer
+            } catch (_: Exception) {}
+        }
         if (sharedImageUri != null || sharedText != null || sharedShortcutId != null) {
             reactContext.runOnJSQueueThread {
                 sendSharedDataEvent()
@@ -227,28 +235,45 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
+    private fun computeInSampleSize(outWidth: Int, outHeight: Int): Int {
+        if (outWidth <= 0 || outHeight <= 0) return 1
+        var sampleSize = 1
+        val maxDim = Math.max(outWidth, outHeight)
+        val minDim = Math.min(outWidth, outHeight)
+        while (maxDim / sampleSize > 1500 && minDim / sampleSize > 850) {
+            sampleSize *= 2
+        }
+        return sampleSize
+    }
+
     private fun createInputImage(imageUriString: String): InputImage {
         if (imageUriString.startsWith("content://")) {
             val contentUri = Uri.parse(imageUriString)
-            return try {
-                InputImage.fromFilePath(reactContext, contentUri)
-            } catch (e: Exception) {
-                val inputStream = reactContext.contentResolver.openInputStream(contentUri)
-                val bitmap = BitmapFactory.decodeStream(inputStream)
-                inputStream?.close()
-                if (bitmap != null) {
-                    val exifStream = reactContext.contentResolver.openInputStream(contentUri)
-                    val exif = if (exifStream != null) {
-                        val ex = try { ExifInterface(exifStream) } catch (e: Exception) { null }
-                        exifStream.close()
-                        ex
-                    } else null
-                    val rotation = getRotationDegrees(exif)
-                    InputImage.fromBitmap(bitmap, rotation)
-                } else {
-                    InputImage.fromFilePath(reactContext, contentUri)
+            try {
+                val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                reactContext.contentResolver.openInputStream(contentUri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, boundsOptions)
                 }
+                val sampleSize = computeInSampleSize(boundsOptions.outWidth, boundsOptions.outHeight)
+                val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+                val bitmap = reactContext.contentResolver.openInputStream(contentUri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, decodeOptions)
+                }
+                if (bitmap != null) {
+                    val exif = try {
+                        reactContext.contentResolver.openInputStream(contentUri)?.use { exifStream ->
+                            ExifInterface(exifStream)
+                        }
+                    } catch (e: Exception) {
+                        null
+                    }
+                    val rotation = getRotationDegrees(exif)
+                    return InputImage.fromBitmap(bitmap, rotation)
+                }
+            } catch (_: Exception) {
+                // Fallback to InputImage.fromFilePath below
             }
+            return InputImage.fromFilePath(reactContext, contentUri)
         }
 
         // File path or file:// URI
@@ -262,14 +287,10 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
             throw IllegalArgumentException("File does not exist at path: $cleanPath")
         }
 
-        // Decode bounds to prevent OOM on 48MP phone cameras
+        // Decode bounds to prevent OOM and avoid slow full-res ML Kit passes on high-MP photos
         val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, boundsOptions)
-        var sampleSize = 1
-        val maxDimension = Math.max(boundsOptions.outWidth, boundsOptions.outHeight)
-        while (maxDimension / sampleSize > 2400) {
-            sampleSize *= 2
-        }
+        val sampleSize = computeInSampleSize(boundsOptions.outWidth, boundsOptions.outHeight)
 
         val decodeOptions = BitmapFactory.Options().apply { inSampleSize = sampleSize }
         val bitmap = BitmapFactory.decodeFile(file.absolutePath, decodeOptions)
@@ -282,6 +303,14 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
         }
         val rotation = getRotationDegrees(exif)
         return InputImage.fromBitmap(bitmap, rotation)
+    }
+
+    private data class RowCluster(
+        val lines: MutableList<Text.Line>,
+        var midYSum: Double,
+        var count: Int
+    ) {
+        val midY: Double get() = midYSum / count
     }
 
     private fun buildSpatiallyReconstructedText(visionText: Text): String {
@@ -297,43 +326,46 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
         // Sort lines primarily by top Y position
         val sortedLines = allLines.sortedWith(compareBy({ it.boundingBox?.top ?: 0 }, { it.boundingBox?.left ?: 0 }))
 
-        // Cluster lines into rows based on vertical proximity
-        val rows = mutableListOf<MutableList<Text.Line>>()
+        // Cluster lines into rows based on vertical proximity in O(N * rows) with O(1) midpoint lookup
+        val rows = mutableListOf<RowCluster>()
+        val unboxed = mutableListOf<String>()
         for (line in sortedLines) {
-            val box = line.boundingBox ?: continue
+            val box = line.boundingBox
+            if (box == null) {
+                if (line.text.isNotBlank()) unboxed.add(line.text)
+                continue
+            }
             val lineMidY = (box.top + box.bottom) / 2.0
             val lineHeight = (box.bottom - box.top).coerceAtLeast(10)
             val tolerance = lineHeight * 0.45
 
-            val matchingRow = rows.find { row ->
-                val rowMidY = row.map {
-                    val b = it.boundingBox
-                    if (b != null) (b.top + b.bottom) / 2.0 else 0.0
-                }.average()
-                Math.abs(lineMidY - rowMidY) <= tolerance
-            }
-
+            val matchingRow = rows.find { row -> Math.abs(lineMidY - row.midY) <= tolerance }
             if (matchingRow != null) {
-                matchingRow.add(line)
+                matchingRow.lines.add(line)
+                matchingRow.midYSum += lineMidY
+                matchingRow.count += 1
             } else {
-                rows.add(mutableListOf(line))
+                rows.add(RowCluster(mutableListOf(line), lineMidY, 1))
             }
         }
 
         val sb = StringBuilder()
         for (row in rows) {
-            val sortedRow = row.sortedBy { it.boundingBox?.left ?: 0 }
-            val rowText = sortedRow.joinToString("   ") { it.text }
-            sb.append(rowText).append("\n")
+            if (row.lines.size > 1) {
+                row.lines.sortBy { it.boundingBox?.left ?: 0 }
+            }
+            for (i in row.lines.indices) {
+                if (i > 0) sb.append("   ")
+                sb.append(row.lines[i].text)
+            }
+            sb.append('\n')
+        }
+        for (extra in unboxed) {
+            sb.append(extra).append('\n')
         }
 
         val spatial = sb.toString().trim()
-        val raw = (visionText.text ?: "").trim()
-        return if (spatial.isNotBlank()) {
-            "$spatial\n\n$raw"
-        } else {
-            raw
-        }
+        return if (spatial.isNotBlank()) spatial else (visionText.text ?: "").trim()
     }
 
     @ReactMethod
@@ -343,20 +375,22 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
             return
         }
 
-        try {
-            val image = createInputImage(imageUriString)
-            recognizer.process(image)
-                .addOnSuccessListener { visionText ->
-                    val combinedText = buildSpatiallyReconstructedText(visionText)
-                    promise.resolve(combinedText)
-                }
-                .addOnFailureListener { exception ->
-                    android.util.Log.w("SplitOcrModule", "ML Kit OCR failed: ${exception.message}")
-                    promise.resolve("")
-                }
-        } catch (e: Exception) {
-            android.util.Log.e("SplitOcrModule", "Error loading image for OCR: $imageUriString", e)
-            promise.resolve("")
+        ocrExecutor.execute {
+            try {
+                val image = createInputImage(imageUriString)
+                recognizer.process(image)
+                    .addOnSuccessListener { visionText ->
+                        val combinedText = buildSpatiallyReconstructedText(visionText)
+                        promise.resolve(combinedText)
+                    }
+                    .addOnFailureListener { exception ->
+                        android.util.Log.w("SplitOcrModule", "ML Kit OCR failed: ${exception.message}")
+                        promise.resolve("")
+                    }
+            } catch (e: Exception) {
+                android.util.Log.e("SplitOcrModule", "Error loading image for OCR: $imageUriString", e)
+                promise.resolve("")
+            }
         }
     }
 

@@ -1,3 +1,5 @@
+import PrivateImage from '../src/components/PrivateImage';
+import { useExpenseSnapshot } from '../src/services/useExpenseSnapshot';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   View,
@@ -19,15 +21,16 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../src/theme/useThemeStore';
 import { useResponsive } from '../src/theme/responsive';
 import { useAuthStore } from '../src/features/auth/useAuthStore';
-import { useTripStore, findMyMember, normalizePhone } from '../src/features/trips/useTripStore';
+import { useTripStore, normalizePhone } from '../src/features/trips/useTripStore';
 import { useContactsStore } from '../src/features/contacts/useContactsStore';
-import { formatCurrencyAmount, getUserCurrencyPreference } from '../src/services/currency';
+import { formatCurrencyAmount } from '../src/services/currency';
 import {
   AnalyzedExpenseItem,
   CATEGORY_ICONS,
   SORT_OPTIONS,
   SortOptionId,
-  fetchAllTripsExpenses,
+  analyzeSnapshot,
+  resolveExpenseViewer,
 } from '../src/services/expenseAggregator';
 import { DraggableBottomSheet } from '../src/components/DraggableBottomSheet';
 import { Trip } from '../src/types/database';
@@ -77,14 +80,11 @@ export default function AllExpensesScreen() {
   const { user, profile } = useAuthStore();
   const currentUserPhone =
     profile?.phone_number || (user as any)?.phone || (user as any)?.user_metadata?.phone_number;
-  const { trips, expenses, members, initTrips } = useTripStore();
+  const { trips, members } = useTripStore();
   const contacts = useContactsStore(s => s.contacts);
-  const fetchFriendsSummary = useContactsStore(s => s.fetchFriendsSummary);
-
-  const [allExpenses, setAllExpenses] = useState<AnalyzedExpenseItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [userCurrency, setUserCurrency] = useState('INR');
+  const { data, loading, notice, userCurrency, refreshing, onRefresh } = useExpenseSnapshot();
+  const allExpenses = useMemo(() => analyzeSnapshot(trips, data, user?.id, currentUserPhone, userCurrency),
+    [trips, data, user?.id, currentUserPhone, userCurrency]);
 
   // Search & Filter state
   const [searchQuery, setSearchQuery] = useState('');
@@ -105,36 +105,6 @@ export default function AllExpensesScreen() {
   // Pagination state
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
   const [loadingMore, setLoadingMore] = useState(false);
-
-  const loadData = useCallback(async () => {
-    try {
-      const prefCurr = await getUserCurrencyPreference();
-      setUserCurrency(prefCurr);
-      const items = await fetchAllTripsExpenses(user?.id, currentUserPhone, prefCurr);
-      setAllExpenses(items);
-    } catch (err) {
-      console.warn('[AllExpenses] Failed to load expenses:', err);
-    } finally {
-      setLoading(false);
-    }
-  }, [user?.id, currentUserPhone]);
-
-  useEffect(() => {
-    loadData();
-    if (user?.id) {
-      fetchFriendsSummary(user.id);
-    }
-  }, [loadData, trips, expenses, members, user?.id, fetchFriendsSummary]);
-
-  const onRefresh = async () => {
-    setRefreshing(true);
-    await initTrips();
-    await loadData();
-    if (user?.id) {
-      await fetchFriendsSummary(user.id);
-    }
-    setRefreshing(false);
-  };
 
   // Unique Group Trips ONLY (matching analyser screen)
   const uniqueGroupTrips = useMemo(() => {
@@ -174,16 +144,10 @@ export default function AllExpensesScreen() {
 
     for (const t of trips) {
       const tMembers = members.filter(m => m.trip_id === t.id);
-      const myMember = findMyMember(tMembers, user?.id, currentUserPhone);
+      const myMember = resolveExpenseViewer(tMembers, user?.id, currentUserPhone);
 
       for (const m of tMembers) {
-        const isCurrent = Boolean(
-          (myMember && m.id === myMember.id) ||
-            (currentUserId && (m.profile_id === currentUserId || m.user_id === currentUserId)) ||
-            (currentUserPhone &&
-              m.phone_number &&
-              normalizePhone(currentUserPhone) === normalizePhone(m.phone_number))
-        );
+        const isCurrent = myMember?.id === m.id;
 
         const key = isCurrent
           ? '__current_user__'
@@ -442,6 +406,7 @@ export default function AllExpensesScreen() {
     // 7. Payer filter
     if (selectedPayerFilter !== 'all') {
       result = result.filter(exp => {
+        if (exp.mySharePaise === null) return false;
         if (selectedPayerFilter === 'me') {
           return exp.isMyExpense;
         }
@@ -622,7 +587,7 @@ export default function AllExpensesScreen() {
               ]}
               numberOfLines={1}
             >
-              {item.isMyExpense ? 'Paid by You' : `Paid by ${item.payerName}`}
+              {item.allocationIssue === 'payer' ? 'Unknown payer' : item.allocationIssue ? 'Participants unconfirmed' : item.mySharePaise === null ? 'Membership unconfirmed' : item.isMyExpense ? 'Paid by You' : `Paid by ${item.payerName}`}
             </Text>
             <Text style={[styles.expenseTripBadge, { color: colors.textMuted, fontSize: sf(11) }]} numberOfLines={1}>
               • {item.trip_name}
@@ -630,6 +595,14 @@ export default function AllExpensesScreen() {
           </View>
 
           <View style={[styles.expenseTagRow, { flexWrap: 'wrap', gap: 5 }]}>
+            {item.syncState && item.syncState !== 'confirmed' && (
+              <Text style={{ color: colors.textSecondary, fontSize: sf(11), fontWeight: '600' }}>
+                {item.syncState === 'unverified' ? 'Local only · verify backup'
+                  : item.syncState === 'edited' ? 'Local edit · review sync'
+                  : item.syncState === 'missingSplits' ? 'Cloud splits missing'
+                  : 'Sync pending'}
+              </Text>
+            )}
             {/* Date Tag */}
             <View style={[styles.miniBadgeTag, { backgroundColor: isDark ? '#2D3748' : '#F3F4F6' }]}>
               <Text style={[styles.miniBadgeText, { color: colors.textSecondary, fontSize: sf(10) }]}>
@@ -672,7 +645,7 @@ export default function AllExpensesScreen() {
             </View>
 
             {/* My Share Tag */}
-            {item.mySharePaise > 0 && !item.isMyExpense && (
+            {item.mySharePaise !== null && item.mySharePaise > 0 && !item.isMyExpense && (
               <View style={[styles.miniBadgeTag, { backgroundColor: 'rgba(239, 68, 68, 0.12)' }]}>
                 <Text style={[styles.miniBadgeText, { color: colors.danger, fontSize: sf(10) }]}>
                   Your Share: {formatCurrencyAmount(item.mySharePaise, userCurrency)}
@@ -771,6 +744,13 @@ export default function AllExpensesScreen() {
             )}
           </View>
 
+          {notice ? (
+            <TouchableOpacity accessibilityRole="button" onPress={onRefresh} disabled={refreshing}>
+              <Text accessibilityLiveRegion="polite" style={{ color: colors.textSecondary, fontSize: sf(13), paddingVertical: 8 }}>
+                {notice}
+              </Text>
+            </TouchableOpacity>
+          ) : null}
           {/* 1. TOP CONTROLS ROW (Search Bar + Filter Button + Sort Button) matching Analyser */}
           <View style={styles.controlsRow}>
             <View
@@ -906,7 +886,7 @@ export default function AllExpensesScreen() {
                         }}
                       >
                         {p.avatarUrl ? (
-                          <Image source={{ uri: p.avatarUrl }} style={styles.suggestionAvatarImg} />
+                          <PrivateImage source={{ uri: p.avatarUrl }} style={styles.suggestionAvatarImg} />
                         ) : (
                           <View
                             style={[

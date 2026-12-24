@@ -963,4 +963,72 @@ describe('Voice Expense Parser', () => {
     expect(resolvedPayer?.id).toBe('mem-user-2');
     expect(resolvedPayer?.display_name).toBe('Rohan');
   });
+
+  test('disambiguates multiple matching contacts before adding 1-on-1 expense (e.g. Sonu vs Jayu Mama Sonu)', async () => {
+    const {
+      extractTargetContactQuery,
+      findContactCandidates,
+      runVoiceCopilot,
+    } = require('../src/services/voiceAiService');
+
+    const prompt = 'Find a contact named SONU and split 500 for mutton with her.';
+    const extracted = extractTargetContactQuery(prompt);
+    expect(extracted?.toLowerCase()).toBe('sonu');
+
+    const contacts = [
+      { id: 'c1', name: 'Sonu Patel', phoneNumber: '+919800000001' },
+      { id: 'c2', name: 'Jayu Mama Sonu', phoneNumber: '+919800000002' },
+      { id: 'c3', name: 'Khushi', phoneNumber: '+919800000003' },
+    ];
+    const trips = [
+      { id: 't1', name: 'Split with Jayu Mama Sonu', trip_type: 'friend_split' },
+    ];
+
+    const matches = findContactCandidates('SONU', contacts, trips);
+    expect(matches).toHaveLength(2);
+    expect(matches.map((m: any) => m.name)).toEqual(
+      expect.arrayContaining(['Sonu Patel', 'Jayu Mama Sonu'])
+    );
+
+    const turn1 = await runVoiceCopilot({
+      userPrompt: prompt,
+      trips,
+      contacts,
+      currentUserId: 'user-1',
+    });
+
+    expect(turn1.action?.type).toBe('CHOOSE_CONTACT');
+    expect(turn1.action?.status).toBe('needs_clarification');
+    expect(turn1.action?.contactDisambiguation?.candidates).toHaveLength(2);
+    expect(turn1.action?.contactDisambiguation?.amountPaise).toBe(50000);
+
+    const turn2 = await runVoiceCopilot({
+      userPrompt: 'Jayu Mama Sonu',
+      trips,
+      contacts,
+      currentUserId: 'user-1',
+      pendingAction: turn1.action,
+    });
+
+    expect(turn2.action?.type).toBe('START_CONTACT_SPLIT');
+    expect(turn2.action?.status).toBe('confirmed');
+    expect(turn2.action?.contactSplit?.contactName).toBe('Jayu Mama Sonu');
+    expect(turn2.action?.contactSplit?.amountPaise).toBe(50000);
+  });
+
+  test('supports creating 1-on-1 split directly for a brand new contact name', async () => {
+    const { runVoiceCopilot } = require('../src/services/voiceAiService');
+
+    const turn = await runVoiceCopilot({
+      userPrompt: 'Split 600 for dinner with Kabir',
+      trips: [{ id: 't-goa', name: 'Goa Trip', trip_type: 'group' }],
+      contacts: [{ id: 'c1', name: 'Khushi', phoneNumber: '+919800000003' }],
+      currentUserId: 'user-1',
+    });
+
+    expect(turn.action?.type).toBe('START_CONTACT_SPLIT');
+    expect(turn.action?.status).toBe('confirmed');
+    expect(turn.action?.contactSplit?.contactName).toBe('Kabir');
+    expect(turn.action?.contactSplit?.amountPaise).toBe(60000);
+  });
 });

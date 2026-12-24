@@ -480,74 +480,56 @@ END $$;
 -- 15. AUTO-LINK UNREGISTERED SPLITS (When an unlinked contact signs up)
 -- ==============================================================================
 
-CREATE OR REPLACE FUNCTION public.claim_unlinked_splits(target_user_id uuid, target_phone text)
-RETURNS json
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public
-AS $$
+-- Only the authenticated, phone-confirmed owner can claim an unlinked guest.
+-- No historical friend pointers or already-linked rows are rewritten.
+CREATE OR REPLACE FUNCTION public.claim_verified_guest_splits()
+RETURNS json LANGUAGE plpgsql SECURITY DEFINER SET search_path = '' AS $$
 DECLARE
-  clean_phone text;
-  claimed_members_count int := 0;
-  claimed_trips_count int := 0;
-  member_ids uuid[];
+  viewer uuid := auth.uid();
+  digits text;
+  claimed uuid[];
 BEGIN
-  IF target_phone IS NULL OR length(trim(target_phone)) < 6 THEN
-    RETURN json_build_object('success', false, 'reason', 'Invalid phone number');
+  SELECT regexp_replace(phone, '[^0-9]', '', 'g') INTO digits
+  FROM auth.users WHERE id = viewer AND phone_confirmed_at IS NOT NULL;
+  IF digits IS NULL OR length(digits) NOT BETWEEN 10 AND 15 THEN
+    RETURN json_build_object('success', true, 'claimed_members', 0);
   END IF;
 
-  -- Extract last 10 digits to normalize against country codes and formats
-  clean_phone := right(regexp_replace(target_phone, '[^0-9]', '', 'g'), 10);
-  IF length(clean_phone) < 6 THEN
-    RETURN json_build_object('success', false, 'reason', 'Phone too short');
-  END IF;
-
-  -- Find all unlinked trip_members whose normalized phone matches
-  SELECT coalesce(array_agg(id), ARRAY[]::uuid[]) INTO member_ids
-  FROM public.trip_members
-  WHERE (profile_id IS NULL OR profile_id != target_user_id)
-    AND phone_number IS NOT NULL
-    AND right(regexp_replace(phone_number, '[^0-9]', '', 'g'), 10) = clean_phone;
-
-  IF array_length(member_ids, 1) > 0 THEN
-    -- 1. Link trip members to the registered user
-    UPDATE public.trip_members
-    SET
-      profile_id = target_user_id,
-      user_id = target_user_id,
-      is_guest = false
-    WHERE id = ANY(member_ids);
-
-    GET DIAGNOSTICS claimed_members_count = ROW_COUNT;
-
-    -- 2. Link splits to the registered user profile
-    UPDATE public.expense_splits
-    SET profile_id = target_user_id
-    WHERE member_id = ANY(member_ids)
-      AND (profile_id IS NULL OR profile_id != target_user_id);
-
-    -- 3. Link friend_split trips if friend_id was phone or contact
-    UPDATE public.trips
-    SET friend_id = target_user_id::text
-    WHERE trip_type = 'friend_split'
-      AND friend_id IS NOT NULL
-      AND (
-        right(regexp_replace(friend_id, '[^0-9]', '', 'g'), 10) = clean_phone
-        OR id IN (SELECT trip_id FROM public.trip_members WHERE id = ANY(member_ids))
-      );
-
-    GET DIAGNOSTICS claimed_trips_count = ROW_COUNT;
-  END IF;
-
-  RETURN json_build_object(
-    'success', true,
-    'claimed_members', claimed_members_count,
-    'claimed_trips', claimed_trips_count
-  );
+  WITH eligible AS (
+    SELECT m.id, count(*) OVER (PARTITION BY m.trip_id) AS matches
+    FROM public.trip_members m
+    WHERE m.profile_id IS NULL AND m.user_id IS NULL AND m.is_guest
+      AND m.status = 'accepted' AND m.role = 'member'
+      AND regexp_replace(m.phone_number, '[^0-9]', '', 'g') IN
+        (digits, CASE WHEN digits ~ '^91[0-9]{10}$' THEN right(digits, 10) END)
+      AND NOT EXISTS (SELECT 1 FROM public.trip_members v WHERE v.trip_id = m.trip_id
+        AND (v.profile_id = viewer OR v.user_id = viewer))
+      AND NOT EXISTS (SELECT 1 FROM public.expense_splits s WHERE s.member_id = m.id
+        AND s.profile_id IS NOT NULL AND s.profile_id <> viewer)
+  ), linked AS (
+    UPDATE public.trip_members m SET profile_id = viewer, user_id = viewer, is_guest = false
+    FROM eligible e WHERE m.id = e.id AND e.matches = 1
+      AND m.profile_id IS NULL AND m.user_id IS NULL AND m.is_guest
+    RETURNING m.id
+  )
+  SELECT array_agg(id) INTO claimed FROM linked;
+  UPDATE public.expense_splits SET profile_id = viewer
+    WHERE member_id = ANY(claimed) AND profile_id IS NULL;
+  RETURN json_build_object('success', true, 'claimed_members', coalesce(cardinality(claimed), 0));
 END;
 $$;
+REVOKE ALL ON FUNCTION public.claim_verified_guest_splits() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.claim_verified_guest_splits() TO authenticated;
 
-GRANT EXECUTE ON FUNCTION public.claim_unlinked_splits(uuid, text) TO authenticated, anon;
+-- Compatibility for older clients. Never trust their supplied phone or identity.
+CREATE OR REPLACE FUNCTION public.claim_unlinked_splits(target_user_id uuid, target_phone text)
+RETURNS json LANGUAGE sql SECURITY INVOKER SET search_path = '' AS $$
+  SELECT CASE WHEN target_user_id = auth.uid() THEN public.claim_verified_guest_splits()
+    ELSE json_build_object('success', true, 'claimed_members', 0) END;
+$$;
+REVOKE ALL ON FUNCTION public.claim_unlinked_splits(uuid,text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.claim_unlinked_splits(uuid,text) TO authenticated;
+
 
 -- ==============================================================================
 -- 15. USER BLOCKS TABLE (Bilateral Contact Blocking)

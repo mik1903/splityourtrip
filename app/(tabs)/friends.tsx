@@ -1,3 +1,4 @@
+import PrivateImage from '../../src/components/PrivateImage';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   View,
@@ -136,7 +137,7 @@ const FriendRowItem = React.memo(function FriendRowItem({
             ]}
           >
             {item.avatarUrl || (item.profileId === currentUserId && userAvatarUrl) ? (
-              <Image
+              <PrivateImage
                 source={{ uri: (item.avatarUrl || userAvatarUrl) as string }}
                 style={{ width: '100%', height: '100%' }}
                 resizeMode="cover"
@@ -810,7 +811,7 @@ export default function FriendsScreen() {
                     ]}
                   >
                     {profile?.avatar_url ? (
-                      <Image
+                      <PrivateImage
                         source={{ uri: profile.avatar_url }}
                         style={{ width: '100%', height: '100%', borderRadius: 12 }}
                       />

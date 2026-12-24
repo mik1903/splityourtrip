@@ -3,11 +3,13 @@ import * as FileSystem from 'expo-file-system';
 import { supabase, supabaseAnonKey, isSupabaseConfigured } from '../lib/supabase';
 import { decodeBase64ToArrayBuffer } from '../features/auth/useAuthStore';
 
-const SUPABASE_BASE_URL = 'https://hpjizujbzvwkxvfsoqqd.supabase.co';
+import {supabaseUrl as SUPABASE_BASE_URL} from '../lib/supabase';
+import {mediaReference} from './mediaPath';
+import {accountEpoch,accountId} from '../lib/accountScope';
 
 /**
  * Uploads a local file URI (from Expo ImagePicker / camera / cropper) or base64 data to Supabase Storage
- * and returns the permanent public URL.
+ * and returns the private storage reference.
  * Uses native streaming FileSystem.uploadAsync on iOS/Android for 100% reliable uploads without heap memory limits.
  */
 export async function uploadImageToSupabase(
@@ -34,7 +36,8 @@ export async function uploadImageToSupabase(
   const mimeType = customMimeType || (cleanExt === 'png' ? 'image/png' : 'image/jpeg');
 
   const uploadEndpoint = `${SUPABASE_BASE_URL}/storage/v1/object/${bucket}/${storagePath}`;
-  const publicUrl = `${SUPABASE_BASE_URL}/storage/v1/object/public/${bucket}/${storagePath}`;
+  const epoch=accountEpoch();
+  if(!accountId())return null;
 
   // Strategy 1: Supabase JS Admin client with ArrayBuffer (most reliable for Supabase Storage)
   try {
@@ -52,6 +55,7 @@ export async function uploadImageToSupabase(
 
     if (cleanB64) {
       const arrayBuffer = decodeBase64ToArrayBuffer(cleanB64);
+      if(epoch!==accountEpoch())return null;
       const client = supabase;
       const { data: upData, error: upErr } = await client.storage
         .from(bucket)
@@ -61,10 +65,7 @@ export async function uploadImageToSupabase(
         });
 
       if (!upErr && upData?.path) {
-        const { data: pubData } = client.storage.from(bucket).getPublicUrl(upData.path);
-        if (pubData?.publicUrl) {
-          return pubData.publicUrl;
-        }
+        return epoch===accountEpoch()?mediaReference(SUPABASE_BASE_URL,bucket,upData.path):null;
       } else if (upErr) {
         console.warn('Supabase Admin Storage error notice:', upErr.message);
       }
@@ -76,6 +77,7 @@ export async function uploadImageToSupabase(
   // Strategy 2: Native streaming upload using FileSystem.uploadAsync fallback
   if (Platform.OS !== 'web' && (imageUriOrBase64.startsWith('file:') || imageUriOrBase64.startsWith('content:'))) {
     try {
+      if(epoch!==accountEpoch())return null;
       const res = await FileSystem.uploadAsync(uploadEndpoint, imageUriOrBase64, {
         httpMethod: 'POST',
         uploadType: (FileSystem as any).FileSystemUploadType?.BINARY_CONTENT ?? 0,
@@ -88,7 +90,7 @@ export async function uploadImageToSupabase(
       });
 
       if (res.status === 200 || res.status === 201) {
-        return publicUrl;
+        return epoch===accountEpoch()?mediaReference(SUPABASE_BASE_URL,bucket,storagePath):null;
       }
     } catch (e) {
       console.warn('FileSystem.uploadAsync notice:', e);
@@ -116,11 +118,16 @@ export async function persistLocalAttachment(uri: string | null | undefined): Pr
   try {
     const docDir = FileSystem.documentDirectory;
     if (!docDir) return uri;
-    if (uri.startsWith(docDir)) return uri;
+    const owner=accountId();
+    if(!owner)return null;
+    const folder=docDir+'accounts/'+encodeURIComponent(owner)+'/';
+    if(uri.startsWith(folder))return uri;
+    if(uri.startsWith(docDir+'accounts/'))return null;
+    if(!(await FileSystem.getInfoAsync(folder)).exists)await FileSystem.makeDirectoryAsync(folder,{intermediates:true});
 
     const ext = uri.split('.').pop()?.split('?')[0] || 'jpg';
     const cleanExt = ext.length <= 5 ? ext.toLowerCase() : 'jpg';
-    const targetPath = `${docDir}receipt_${Date.now()}_${Math.floor(Math.random() * 10000)}.${cleanExt}`;
+    const targetPath = `${folder}receipt_${Date.now()}_${Math.floor(Math.random() * 10000)}.${cleanExt}`;
     await FileSystem.copyAsync({ from: uri, to: targetPath });
     return targetPath;
   } catch (e) {
@@ -130,7 +137,7 @@ export async function persistLocalAttachment(uri: string | null | undefined): Pr
 }
 
 /**
- * Uploads an expense screenshot / receipt / ticket to Supabase Storage and returns its permanent URL.
+ * Uploads an expense screenshot / receipt / ticket to Supabase Storage and returns its private storage reference.
  */
 export async function uploadExpenseAttachment(
   tripId: string,
@@ -160,7 +167,7 @@ export async function uploadExpenseAttachment(
 }
 
 /**
- * Uploads a trip cover image to Supabase Storage and returns its permanent URL.
+ * Uploads a trip cover image to Supabase Storage and returns its private storage reference.
  */
 export async function uploadTripCoverImage(tripId: string, imageUri: string | null): Promise<string | null> {
   if (!imageUri) return null;
@@ -178,7 +185,7 @@ export async function uploadTripCoverImage(tripId: string, imageUri: string | nu
 }
 
 /**
- * Uploads voice audio recording to Supabase Storage and returns its permanent URL.
+ * Uploads voice audio recording to Supabase Storage and returns its private storage reference.
  */
 export async function uploadAudioToSupabase(tripId: string, audioUri: string | null): Promise<string | null> {
   if (!audioUri) return null;
@@ -190,7 +197,7 @@ export async function uploadAudioToSupabase(tripId: string, audioUri: string | n
 }
 
 /**
- * Uploads a document (PDF, TXT, doc) to Supabase Storage and returns its permanent URL.
+ * Uploads a document (PDF, TXT, doc) to Supabase Storage and returns its private storage reference.
  */
 export async function uploadDocumentToSupabase(
   tripId: string,
@@ -217,7 +224,7 @@ export async function uploadDocumentToSupabase(
 }
 
 /**
- * Uploads a video (MP4, MOV, etc.) to Supabase Storage and returns its permanent URL.
+ * Uploads a video (MP4, MOV, etc.) to Supabase Storage and returns its private storage reference.
  */
 export async function uploadVideoToSupabase(
   tripId: string,

@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { Platform, NativeModules } from 'react-native';
 import * as WebBrowser from 'expo-web-browser';
 import * as Linking from 'expo-linking';
+import { activateAccount } from '../../lib/accountScope';
 import { AppStorage } from '../../lib/storage';
 import { supabase, isSupabaseConfigured, GOOGLE_WEB_CLIENT_ID } from '../../lib/supabase';
 import { Profile } from '../../types/database';
@@ -239,7 +240,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           } catch {}
         }
 
-        if (profileRow) {
+        if (profileRow && get().user?.id === targetUserId) {
           const resolvedCurrency = profileRow.currency || get().profile?.currency || 'INR';
           if (resolvedCurrency) {
             await setUserCurrencyPreference(resolvedCurrency);
@@ -266,6 +267,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
             );
           } catch {}
 
+          if (get().user?.id !== targetUserId) return get().profile;
           set({ profile: updatedProfile });
           return updatedProfile;
         }
@@ -322,7 +324,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       if (!dbProfile) {
         try {
           const { data: authData } = await supabase.auth.getUser();
-          if (authData?.user) {
+          if (authData?.user?.id === userId) {
             metaName =
               authData.user.user_metadata?.full_name ||
               authData.user.user_metadata?.name ||
@@ -440,12 +442,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
 
     try {
-      // 1. Restore last known profile from local storage immediately so UI is populated with zero latency
+      // Only hydrate the cache belonging to the restored Supabase session.
+      const { data: { session } } = await supabase.auth.getSession();
+      if (get().user?.id !== session?.user?.id) resetUserStores();
+      activateAccount(session?.user?.id);
       try {
         const lastProfileRaw = await AppStorage.getItem('@splityourtrip_last_active_profile');
         if (lastProfileRaw) {
           const cached = JSON.parse(lastProfileRaw);
-          if (cached?.id && isValidUUID(cached.id)) {
+          if (cached?.id && cached.id === session?.user?.id && isValidUUID(cached.id)) {
             set({
               user: { id: cached.id, email: cached.email } as any,
               profile: cached,
@@ -457,8 +462,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         }
       } catch {}
 
-      // 2. Fetch live session from Supabase
-      const { data: { session } } = await supabase.auth.getSession();
+
       if (session?.user) {
         const profile = await get().ensureProfile(
           session.user.id,
@@ -491,17 +495,14 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           }
         } catch {}
       } else {
-        if (!get().profile) {
-          set({ user: null, profile: null, isLoading: false });
-        } else {
-          set({ isLoading: false });
-        }
+        set({ user: null, profile: null, isLoading: false });
       }
 
       // Listen to auth changes - ONLY reset when explicitly signed out!
       supabase.auth.onAuthStateChange(async (event, session) => {
         const prevUser = get().user;
         const newUser = session?.user;
+        activateAccount(newUser?.id);
 
         if (event === 'SIGNED_OUT') {
           resetUserStores();
@@ -549,7 +550,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
           // Background non-blocking sync
           get().ensureProfile(newUser.id, fallbackName).then(enriched => {
-            if (enriched) set({ profile: enriched });
+            if (enriched && get().user?.id === newUser.id) set({ profile: enriched });
           }).catch(() => {});
           syncUserData(newUser.id).catch(() => {});
         }
@@ -1221,11 +1222,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     resetUserStores();
     try {
       await clearAssistantData();
-      await AppStorage.removeItem('@splityourtrip_local_trips');
+      await AppStorage.removeItem('@splityourtrip_last_active_profile');
       await AppStorage.removeItem('@splityourtrip_cached_contacts');
       await AppStorage.removeItem('@splityourtrip_last_login_at');
       await AppStorage.removeItemsByPrefix([
-        '@splityourtrip_local_details_',
+        // Keep unsynced details in the signed-out account's private namespace.
         '@splityourtrip_analyser_cached_',
       ]);
     } catch {}
@@ -1388,3 +1389,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     return { error: null };
   },
 }));
+
+useAuthStore.subscribe((next,previous)=>{
+  if(next.user?.id===previous.user?.id)return;
+  activateAccount(next.user?.id);
+  try { require('../notifications/useNotificationStore').useNotificationStore.setState({notifications:[],unreadCount:0,activeToast:null}); } catch {}
+  try { require('../settlements/useUpiPaymentStore').useUpiPaymentStore.setState({pendingPayment:null,showConfirmModal:false,isSubmitting:false}); } catch {}
+});

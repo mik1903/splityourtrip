@@ -1,3 +1,4 @@
+import PrivateImage, {useMediaUri} from './PrivateImage';
 import React, { useState, useRef, useEffect, useCallback, memo } from 'react';
 import {
   Modal,
@@ -107,7 +108,7 @@ const ImageSlide = memo(({
                 </Text>
               </View>
             ) : (
-              <Image
+              <PrivateImage
                 source={{ uri: item.url }}
                 style={styles.fullMedia}
                 resizeMode="contain"
@@ -138,6 +139,7 @@ const VideoSlide = memo(({
   isMuted: boolean;
   onToggleChrome: () => void;
 }) => {
+  const mediaUri=useMediaUri(item.url);
   const videoRef = useRef<any>(null);
   const [isPlaying, setIsPlaying] = useState(isActive);
   const [videoLoading, setVideoLoading] = useState(true);
@@ -158,10 +160,10 @@ const VideoSlide = memo(({
     <View style={styles.slideContainer}>
       <TouchableWithoutFeedback onPress={onToggleChrome}>
         <View style={styles.imageWrapper}>
-          {Video ? (
+          {Video && mediaUri ? (
             <Video
               ref={videoRef}
-              source={{ uri: item.url }}
+              source={{ uri: mediaUri }}
               style={styles.fullMedia}
               resizeMode={ResizeMode.CONTAIN}
               useNativeControls={false}

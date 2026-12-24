@@ -1,3 +1,4 @@
+import PrivateImage from './PrivateImage';
 import React, { useState } from 'react';
 import {
   View,
@@ -129,7 +130,7 @@ export default function UpiConfirmModal() {
         {/* Optional Screenshot Attachment */}
         {screenshotUri ? (
           <View style={[styles.previewBox, { borderColor: colors.border, backgroundColor: colors.inputBackground }]}>
-            <Image source={{ uri: screenshotUri }} style={styles.previewImage} />
+            <PrivateImage source={{ uri: screenshotUri }} style={styles.previewImage} />
             <View style={{ flex: 1, marginLeft: 10 }}>
               <Text style={[styles.previewTitle, { color: colors.text }]}>Screenshot Attached</Text>
               <Text style={[styles.previewSub, { color: colors.textSecondary }]}>

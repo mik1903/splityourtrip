@@ -144,6 +144,7 @@ export const useNotificationStore = create<NotificationState>((set, get) => ({
     try {
       const key = getNotificationStorageKey(userId);
       const raw = await AppStorage.getItem(key);
+      if(key!==getNotificationStorageKey())return;
       if (raw) {
         const parsed: AppNotification[] = JSON.parse(raw);
         if (Array.isArray(parsed)) {

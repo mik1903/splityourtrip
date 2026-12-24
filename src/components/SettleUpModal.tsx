@@ -1,3 +1,5 @@
+import {uploadImageToSupabase} from '../services/imageUpload';
+import PrivateImage from './PrivateImage';
 import React, { useState, useMemo, useEffect } from 'react';
 import {
   View,
@@ -283,36 +285,6 @@ export default function SettleUpModal({
         user?.email?.split('@')[0] ||
         'You';
 
-      // 1. Upload screenshot if present
-      let cloudScreenshotUrl: string | null = null;
-      if (screenshotUri && isSupabaseConfigured) {
-        try {
-          const ext = screenshotUri.split('.').pop()?.split('?')[0] || 'jpg';
-          const storagePath = `payment_proofs/proof_${Date.now()}.${ext}`;
-          const base64Data = await FileSystem.readAsStringAsync(screenshotUri, {
-            encoding: FileSystem.EncodingType.Base64,
-          });
-          const arrayBuffer = decodeBase64ToArrayBuffer(base64Data);
-
-          const client = supabase;
-          const { data: upData, error: upErr } = await client.storage
-            .from('attachments')
-            .upload(storagePath, arrayBuffer, {
-              contentType: ext === 'png' ? 'image/png' : 'image/jpeg',
-              upsert: true,
-            });
-
-          if (!upErr && upData?.path) {
-            const { data: pubData } = client.storage
-              .from('attachments')
-              .getPublicUrl(upData.path);
-            cloudScreenshotUrl = pubData?.publicUrl || null;
-          }
-        } catch (upError) {
-          console.warn('Screenshot upload notice:', upError);
-        }
-      }
-
       const claimId = `claim_${Date.now()}`;
       const displayText = `💸 ${paymentMethod === 'cash' ? '💵 Cash' : '📱 UPI'} Payment: ${formatCurrencyAmount(amountPaise, 'INR')}`;
 
@@ -365,6 +337,10 @@ export default function SettleUpModal({
         throw new Error('Could not identify trip or friend split for settlement.');
       }
 
+      const cloudScreenshotUrl=screenshotUri && isSupabaseConfigured
+        ? await uploadImageToSupabase('attachments',`settlements/${targetTripId}/${Date.now()}_proof.jpg`,screenshotUri)
+        : null;
+      if(screenshotUri&&!cloudScreenshotUrl)throw Error('Could not upload proof. Retry or remove the screenshot.');
       const targetDesc = `${paymentMethod === 'cash' ? '💵 Cash' : '📱 UPI'} Settlement: ${payerName} paid ${selectedReceiver.name}`;
 
       // Dispatch pending settlement claim payload to chats so receiver can verify and accept!
@@ -385,8 +361,8 @@ export default function SettleUpModal({
         receiverId: selectedReceiver.profileId || selectedReceiver.id,
         receiverMemberId,
         receiverPhone: selectedReceiver.phone || null,
-        screenshotUrl: cloudScreenshotUrl || screenshotUri,
-        mediaUrl: cloudScreenshotUrl || screenshotUri,
+        screenshotUrl: cloudScreenshotUrl,
+        mediaUrl: cloudScreenshotUrl,
         isTripRelated: Boolean(selectedTrip),
         tripId: targetTripId,
         tripName: selectedTrip?.name || personalTripObj?.name || null,
@@ -399,10 +375,10 @@ export default function SettleUpModal({
           currentUserId,
           payerName,
           JSON.stringify(payload),
-          cloudScreenshotUrl || screenshotUri
+          cloudScreenshotUrl
             ? {
                 type: 'image',
-                url: (cloudScreenshotUrl || screenshotUri) as string,
+                url: (cloudScreenshotUrl) as string,
                 name: 'Payment_Screenshot.jpg',
               }
             : undefined,
@@ -423,10 +399,10 @@ export default function SettleUpModal({
               currentUserId,
               payerName,
               JSON.stringify({ ...payload, personalTripId: personalTrip.id }),
-              cloudScreenshotUrl || screenshotUri
+              cloudScreenshotUrl
                 ? {
                     type: 'image',
-                    url: (cloudScreenshotUrl || screenshotUri) as string,
+                    url: (cloudScreenshotUrl) as string,
                     name: 'Payment_Screenshot.jpg',
                   }
                 : undefined,
@@ -443,10 +419,10 @@ export default function SettleUpModal({
           currentUserId,
           payerName,
           JSON.stringify(payload),
-          cloudScreenshotUrl || screenshotUri
+          cloudScreenshotUrl
             ? {
                 type: 'image',
-                url: (cloudScreenshotUrl || screenshotUri) as string,
+                url: (cloudScreenshotUrl) as string,
                 name: 'Payment_Screenshot.jpg',
               }
             : undefined,
@@ -873,7 +849,7 @@ export default function SettleUpModal({
 
                 {screenshotUri ? (
                   <View style={styles.screenshotPreviewContainer}>
-                    <Image source={{ uri: screenshotUri }} style={styles.screenshotThumbnail} />
+                    <PrivateImage source={{ uri: screenshotUri }} style={styles.screenshotThumbnail} />
                     <TouchableOpacity
                       style={styles.removeScreenshotBtn}
                       onPress={() => setScreenshotUri(null)}

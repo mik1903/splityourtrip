@@ -117,46 +117,57 @@ const MEDICAL_BRANDS = [
   'practo'
 ];
 
-/**
- * Normalizes common OCR misread patterns where the Indian Rupee symbol '₹'
- * was recognized as the digit '7' (either attached or separated by space/punctuation)
- * or other OCR noise symbols (?, *, >, •, ·, T, F, z).
- * Examples:
- * - "₹7100" -> "₹ 100", "₹7100.00" -> "₹ 100.00"
- * - "Paid 7100.00" -> "Paid: ₹ 100.00"
- * - "Total: 7 100.00" -> "Total: ₹ 100.00"
- * - "Total: 7. 100.00" -> "Total: ₹ 100.00"
- * - "7- 100" -> "₹ 100"
- * - "7 160.00" -> "₹ 160.00"
- * - "Amount: 7: 250" -> "Amount: ₹ 250"
- * - "? 100", "* 100", "> 100" -> "₹ 100"
- */
+const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const toTitleCaseBrand = (brand: string) =>
+  brand
+    .split(' ')
+    .map(w => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+
+const ALL_KNOWN_BRANDS = [
+  ...FOOD_BRANDS,
+  ...GROCERY_BRANDS,
+  ...FUEL_BRANDS,
+  ...TRAVEL_TICKET_BRANDS,
+  ...STAY_BRANDS,
+  ...SHOPPING_BRANDS,
+  ...MEDICAL_BRANDS,
+];
+
+const COMPILED_BRAND_MATCHERS = ALL_KNOWN_BRANDS.map(brand => ({
+  regex: new RegExp(`\\b${escapeRegex(brand)}\\b`, 'i'),
+  title: toTitleCaseBrand(brand),
+}));
+
+const ANY_KNOWN_BRAND_REGEX = new RegExp(
+  `\\b(?:${ALL_KNOWN_BRANDS.map(escapeRegex).join('|')})\\b`,
+  'i'
+);
+
+const buildCategoryRegex = (brands: string[]) =>
+  new RegExp(brands.map(escapeRegex).join('|'), 'i');
+
+const FOOD_CATEGORY_REGEX = buildCategoryRegex(FOOD_BRANDS);
+const GROCERY_CATEGORY_REGEX = buildCategoryRegex(GROCERY_BRANDS);
+const FUEL_CATEGORY_REGEX = buildCategoryRegex(FUEL_BRANDS);
+const TRAVEL_CATEGORY_REGEX = buildCategoryRegex(TRAVEL_TICKET_BRANDS);
+const STAY_CATEGORY_REGEX = buildCategoryRegex(STAY_BRANDS);
+
+// Normalize separated currency glyphs. An attached 7 can be part of the price.
 export function normalizeRupeeOcrGlyphs(rawText: string): string {
   if (!rawText) return '';
   let text = rawText;
 
-  // 1. Double-glyph OCR misreads: Rupee / Rs symbol immediately followed by 7 and numbers
-  // e.g. "₹7100" -> "₹ 100", "₹ 7500" -> "₹ 500", "Rs. 7200" -> "₹ 200", "₹7100.00" -> "₹ 100.00"
-  // Excludes genuine comma thousands like "₹ 7,100"
-  text = text.replace(/(?:[₹\u20B9]|rs\.?|inr)\s*7([1-9]\d{1,4}(?:\.\d{1,2})?)(?!\s*,\s*\d)/gi, '₹ $1');
-  text = text.replace(/(?:[₹\u20B9]|rs\.?|inr)\s*7([1-9]\d{0,1},\d{3}(?:\.\d{1,2})?)\b/gi, '₹ $1');
   // Some OCR engines emit the Rupee glyph twice, as "₹ 7 850". Preserve
   // comma-formatted genuine amounts ("₹ 7,850") but drop the duplicate 7.
-  text = text.replace(/([₹\u20B9]|rs\.?|inr)\s*7\s+([1-9]\d{1,4}(?:\.\d{1,2})?)(?!\s*,\s*\d)/gi, '$1 $2');
-
-  // 2. Action / Keyword followed by 7 and numbers without currency symbol
-  // e.g. "Paid 7100.00" -> "Paid: ₹ 100.00", "Total: 7500" -> "Total: ₹ 500", "Net: 7250" -> "Net: ₹ 250"
-  text = text.replace(
-    /(^|[^0-9\w])\b(paid|paying|payment(?:\s*of)?|amount|total|net|payable|tot|bill|charge|sale|debited(?:\s*(?:by|of))?)\s*[:\-]?\s*7([1-9]\d{1,4}(?:\.\d{1,2})?)(?!\s*,\s*\d)/gi,
-    '$1$2: ₹ $3'
-  );
+  text = text.replace(/([₹\u20B9]|rs\.?|inr)[^\S\r\n]*7[^\S\r\n]+([1-9]\d{1,4}(?:\.\d{1,2})?)(?![^\S\r\n]*,[^\S\r\n]*\d)/gi, '$1 $2');
 
   // 3. Spaced or punctuated 7 before numbers: "7 100", "7. 100", "7- 100", "7: 250", "7 / 100"
   text = text.replace(
-    /(^|[^0-9₹\u20B9$€£¥\w])7\s*(?:([.\-/:*])\s*|\s+)([1-9]\d*(?:\.\d{1,2})?)\b/g,
+    /(^|[^0-9₹\u20B9$€£¥\w])7(?!\.\d)[^\S\r\n]*(?:([.\-/:*])[^\S\r\n]*|[^\S\r\n]+)([1-9]\d*(?:\.\d{1,2})?)\b/g,
     (match, prefix, symbol, num, offset, fullStr) => {
       const preceding = fullStr.slice(Math.max(0, offset - 12), offset + prefix.length).toLowerCase();
-      if (/\b(?:rs\.?|inr|usd|eur|gbp)\s*$/i.test(preceding)) {
+      if (/\b(?:rs\.?|inr|usd|eur|gbp)[^\S\r\n]*$/i.test(preceding)) {
         return match;
       }
       return `${prefix}₹ ${num}`;
@@ -165,7 +176,7 @@ export function normalizeRupeeOcrGlyphs(rawText: string): string {
 
   // 4. Common OCR noise symbols substituted for Rupee symbol: "? 100", "* 100", "> 100", "• 100", "T 100", "z 100"
   text = text.replace(
-    /(^|[^0-9\w])([?*#TFzrt>vV•·․\u00B7\u2022\u2024\u2219\u25cf£€¥(])\s+([1-9]\d*(?:\.\d{1,2})?)\b/g,
+    /(^|[^0-9\w])([?*#TFzrt>vV•·․\u00B7\u2022\u2024\u2219\u25cf£€¥(])[^\S\r\n]+([1-9]\d*(?:\.\d{1,2})?)\b/g,
     '$1₹ $3'
   );
 
@@ -246,7 +257,7 @@ export const extractAmountCandidatesFromSlice = (
     .replace(/[₹\u20B9$€£¥✓✔·•․\u00B7\u2022\u2024\u2219\u25cf]/g, ' ')
     .replace(/\b(?:rs\.?|inr|inr\.?|rp|usd|eur|gbp)\b/gi, ' ')
     // Normalize OCR rupee misreads where isolated 7 is followed by space/separator before a number
-    .replace(/(?:^|\s)7\s*(?:[.\-/:*]|\s)\s*(?=\d)/g, ' ')
+    .replace(/(?:^|\s)7(?!\.\d)\s*(?:[.\-/:*]|\s)\s*(?=\d)/g, ' ')
     .replace(/(?:^|\s)[✓✔?*#TFzrt>vV•·․\u00B7\u2022\u2024\u2219\u25cf:\-~'"`]\s*(?=\d)/g, ' ')
     .replace(/[\/\-=:;|]+$/, '')
     .trim();
@@ -326,66 +337,32 @@ export const extractAmountCandidatesFromSlice = (
   return candidates;
 };
 
-/**
- * Extracts line item prices, subtotal, and taxes from receipt lines
- * for mathematical consistency verification.
- */
-function extractReceiptMathData(lines: string[]) {
-  const itemPrices: number[] = [];
-  let subtotal: number | null = null;
-  const taxes: number[] = [];
-
-  const subtotalRegex = /\b(?:sub\s*total|subtotal|sub-total)\b/i;
-  const taxRegex = /\b(?:gst|cgst|sgst|vat|tax|service\s*charge|service\s*tax|cess)\b/i;
-  const totalRegex =
-    /\b(?:grand\s*total|g\.?\s*total|gross\s*total|net\s*(?:payable|amount|amt|pay|bill)|payable\s*(?:amount|amt)|final\s*(?:amount|total|payable)|total)\b/i;
-  const skipWordsRegex =
-    /\b(?:phone|tel|fssai|gstin|date|time|table|order|check|pax|token|bill\s*no|inv\s*no|cashier)\b/i;
-
-  for (const line of lines) {
-    if (skipWordsRegex.test(line)) continue;
-
-    // Check subtotal line
-    if (subtotalRegex.test(line)) {
-      const candidates = extractAmountCandidatesFromSlice(line);
-      if (candidates.length > 0) {
-        subtotal = candidates[0].paise / 100;
-      }
-      continue;
-    }
-
-    // Check tax line
-    if (taxRegex.test(line)) {
-      const candidates = extractAmountCandidatesFromSlice(line);
-      if (candidates.length > 0) {
-        taxes.push(candidates[0].paise / 100);
-      }
-      continue;
-    }
-
-    // Skip total lines when harvesting line items
-    if (totalRegex.test(line)) continue;
-
-    // Line item candidates
-    const candidates = extractAmountCandidatesFromSlice(line);
-    for (const c of candidates) {
-      const val = c.paise / 100;
-      if (val >= 5 && val < 50000 && !itemPrices.includes(val)) {
-        itemPrices.push(val);
-      }
-    }
+// Some OCR engines emit all labels before the price column. Align the
+// subtotal and adjustments from the end, then check their arithmetic.
+function columnTotal(lines: string[], totalIndex: number): number | undefined {
+  const signs: number[] = [];
+  let i = totalIndex - 1;
+  for (; i >= 0 && !/\bsub[ -]?total\b/i.test(lines[i]); i--) {
+    const label = lines[i];
+    if (/\b(?:discount|coupon|savings|rebate)\b/i.test(label)) signs.unshift(-1);
+    else if (/\b(?:[cis]?gst|vat|tax|service charge|cess|delivery fee)\b/i.test(label)) signs.unshift(1);
+    else return;
   }
+  if (i < 0 || /\d/.test(lines[i])) return;
 
-  const itemsSum = itemPrices.reduce((a, b) => a + b, 0);
-  const taxesSum = taxes.reduce((a, b) => a + b, 0);
-
-  return {
-    itemPrices,
-    itemsSum,
-    subtotal,
-    taxes,
-    taxesSum,
-  };
+  const prices: number[] = [];
+  for (const line of lines.slice(totalIndex + 1)) {
+    if (!/^[+−-]?\s*(?:₹|rs\.?|inr|[$€£•·])?\s*\d[\d,]*(?:\.\d{1,2})?\.?$/i.test(line)) break;
+    const [price] = extractAmountCandidatesFromSlice(line);
+    if (!price) return;
+    prices.push(price.paise);
+  }
+  const subtotalIndex = prices.length - signs.length - 2;
+  if (subtotalIndex < 1) return;
+  const subtotal = prices[subtotalIndex];
+  if (prices.slice(0, subtotalIndex).reduce((sum, value) => sum + value, 0) !== subtotal) return;
+  const due = signs.reduce((sum, sign, index) => sum + sign * prices[subtotalIndex + index + 1], subtotal);
+  if (due === prices[prices.length - 1]) return due;
 }
 
 export interface RupeeOcrDisambiguation {
@@ -396,256 +373,37 @@ export interface RupeeOcrDisambiguation {
   confidence: number;
 }
 
-/**
- * Intelligent Disambiguation between Rupee symbol '₹' misread as '7' vs genuine numbers starting with 7.
- * Trained on Indian & Global payment screenshots and physical/thermal receipts:
- * - Direct UPI payment screenshots (Google Pay, PhonePe, Paytm, CRED, Amazon Pay, BHIM, Navi, Super.money, Bank UPI)
- * - Receipt mathematical consistency checks (Line items, subtotal, CGST/SGST taxes)
- * - Indian currency denomination patterns & number formatting (lack of comma after 7 indicates leading Rupee glyph OCR misread)
- * - OCR glyph duplication (where ₹ glyph was recognized as both '₹' and '7': e.g. "₹7100" -> ₹100)
- */
+// A currency prefix, missing comma or familiar denomination alone cannot
+// establish a duplicate glyph. Only correct a contiguous 7 with corroboration.
 export function detectRupeeOcrConfusion(
   amountPaise: number,
   lines: string[],
-  normalizedText: string,
-  app?: string
+  _normalizedText: string,
+  _app?: string
 ): RupeeOcrDisambiguation {
-  const rupeeVal = amountPaise / 100;
-  const rupeeStr = rupeeVal.toString();
+  const digits = String(amountPaise);
+  if (!digits.startsWith('7') || digits.length < 4) return { isMisread: false, confidence: 1 };
+  const alternativePaise = Number(digits.slice(1));
+  if (!alternativePaise) return { isMisread: false, confidence: 1 };
 
-  // If amount doesn't start with 7 or is <= 7, no Rupee-to-7 confusion
-  if (!rupeeStr.startsWith('7') || rupeeVal <= 7) {
-    return { isMisread: false, confidence: 1 };
-  }
-
-  // Calculate candidate without the leading '7'
-  // e.g. 7100 -> 100, 7160 -> 160, 7500 -> 500, 7250 -> 250, 750 -> 50, 7700 -> 700, 71000 -> 1000
-  const without7Str = rupeeStr.replace(/^7/, '');
-  const without7Val = parseFloat(without7Str);
-
-  // If removing 7 results in 0 (e.g. 700 -> 00, 70 -> 0, 7000 -> 000), it is a genuine 7!
-  // Note: 770 -> without7Str is 70, which is > 0 (valid ₹70 payment misread as 770!)
-  // Note: 7700 -> without7Str is 700, which is > 0 (valid ₹700 payment misread as 7700!)
-  if (isNaN(without7Val) || without7Val <= 0) {
-    return { isMisread: false, confidence: 1 };
-  }
-
-  const without7Paise = Math.round(without7Val * 100);
-
-  // Extract receipt mathematical data
-  const mathData = extractReceiptMathData(lines);
-
-  // -------------------------------------------------------------
-  // RULE 1: MATHEMATICAL CONSISTENCY (HIGHEST CONFIDENCE)
-  // -------------------------------------------------------------
-
-  // 1A. Does the original 7xxx number match items sum or subtotal?
-  // If multiple receipt items explicitly add up to 7xxx, then 7xxx is genuine!
-  // (Requires at least 2 distinct items so a lone total line is never compared against itself!)
-  if (mathData.itemPrices.length >= 2 && Math.abs(rupeeVal - mathData.itemsSum) < 1.0) {
-    return {
-      isMisread: false,
-      alternativePaise: without7Paise,
-      reason: `Line items sum matches ₹${rupeeVal}`,
-      confidence: 0.99,
-    };
-  }
-  if (mathData.subtotal !== null && Math.abs(rupeeVal - mathData.subtotal) < 1.0) {
-    return {
-      isMisread: false,
-      alternativePaise: without7Paise,
-      reason: `Subtotal matches ₹${rupeeVal}`,
-      confidence: 0.99,
-    };
-  }
-
-  // 1B. Does without7Val match Subtotal?
-  // e.g. Subtotal is 100, and without7Val is 100 (while amount was 7100)
-  if (mathData.subtotal !== null) {
-    if (Math.abs(without7Val - mathData.subtotal) < 1.0) {
-      return {
-        isMisread: true,
-        correctedPaise: without7Paise,
-        alternativePaise: amountPaise,
-        reason: `Matches Subtotal (₹${mathData.subtotal})`,
-        confidence: 0.99,
-      };
-    }
-    // Subtotal + Taxes match without7Val
-    if (Math.abs(without7Val - (mathData.subtotal + mathData.taxesSum)) < 1.5) {
-      return {
-        isMisread: true,
-        correctedPaise: without7Paise,
-        alternativePaise: amountPaise,
-        reason: `Matches Subtotal + Taxes (₹${without7Val})`,
-        confidence: 0.99,
-      };
-    }
-  }
-
-  // 1C. Does without7Val match Line Items Sum?
-  // e.g. items: 110 + 30 + 20 = 160, and without7Val is 160 (while amount was 7160)
-  if (mathData.itemsSum > 0) {
-    if (Math.abs(without7Val - mathData.itemsSum) < 2.0) {
-      return {
-        isMisread: true,
-        correctedPaise: without7Paise,
-        alternativePaise: amountPaise,
-        reason: `Matches sum of receipt items (₹${without7Val})`,
-        confidence: 0.98,
-      };
-    }
-    // Line items + Taxes match without7Val
-    if (Math.abs(without7Val - (mathData.itemsSum + mathData.taxesSum)) < 2.5) {
-      return {
-        isMisread: true,
-        correctedPaise: without7Paise,
-        alternativePaise: amountPaise,
-        reason: `Matches receipt items + tax (₹${without7Val})`,
-        confidence: 0.98,
-      };
-    }
-  }
-
-  // 1D. Single Item Receipt Price Match
-  // e.g. Burger 160.00 -> Total 7160.00
-  const matchingItem = mathData.itemPrices.find(p => Math.abs(p - without7Val) < 0.05);
-  if (matchingItem !== undefined) {
-    return {
-      isMisread: true,
-      correctedPaise: without7Paise,
-      alternativePaise: amountPaise,
-      reason: `Matches line item (₹${matchingItem})`,
-      confidence: 0.98,
-    };
-  }
-
-  // -------------------------------------------------------------
-  // RULE 2: GLYPH DUPLICATION DETECTION (₹7xxx or Rs. 7xxx)
-  // -------------------------------------------------------------
-  // In low-contrast screens and stylized fonts, OCR engines frequently scan the Rupee symbol
-  // as both a currency symbol and the digit 7 (e.g. "₹7100", "₹ 7100", "Rs. 7500", "INR 7200").
-  // If there is NO comma immediately after the 7 (e.g. "₹7100" vs genuine "₹7,100"),
-  // the 7 is guaranteed to be a duplicate OCR stroke of the Rupee glyph!
-  const hasRupeeGlyphBefore7 = lines.some(l => {
-    return /(?:[₹\u20B9]|rs\.?|inr)\s*7[1-9]\d{1,4}/i.test(l) && !/(?:[₹\u20B9]|rs\.?|inr)\s*7,\d{3}/i.test(l);
-  });
-  if (hasRupeeGlyphBefore7) {
-    return {
-      isMisread: true,
-      correctedPaise: without7Paise,
-      alternativePaise: amountPaise,
-      reason: `Rupee glyph (₹) double-scanned as "₹7" ("₹7${without7Str}" → ₹${without7Val})`,
-      confidence: 0.98,
-    };
-  }
-
-  // -------------------------------------------------------------
-  // RULE 3: DIGITAL PAYMENT SCREENSHOTS (GPAY, PHONEPE, PAYTM, ETC.)
-  // -------------------------------------------------------------
-  const isUpiPayment =
-    (app && app !== 'unknown') ||
-    /\b(?:google\s*pay|gpay|phonepe|phone\s*pe|paytm|cred|bhim|navi|super\.?money|amazon\s*pay|whatsapp|upi|completed|payment\s*successful|debited\s*from|money\s*sent|paid\s*to|payment\s*to|transfer\s*to|paying\s*to|utr|txn\s*id|transaction\s*id|banking\s*name|upi\s*ref)\b/i.test(
-      normalizedText
-    );
-
-  // Check if amount has an explicit comma right after 7 (e.g. "7,100" or "7,500.00")
-  const hasCommaRightAfter7 = /(?:^|[^\d])7,\d{3}/.test(normalizedText);
-
-  if (isUpiPayment) {
-    // If it has a comma right after 7 (e.g. 7,100.00), it could genuinely be ₹7,100.
-    // However, if it does NOT have a comma right after 7 (e.g. 7100, 7500, 7200, 7150, 7250, 750, 720, 710, 71000):
-    // In all Indian UPI apps, amounts >= 1,000 ALWAYS render with commas (e.g. ₹ 7,100).
-    // The lack of a comma after 7 proves conclusively that the original number was < 1000 (e.g. ₹100, ₹500, ₹200, ₹50)
-    // and the 7 was the Rupee symbol!
-    if (!hasCommaRightAfter7) {
-      if (
-        (rupeeVal >= 710 && without7Val >= 10 && without7Val <= 100000) ||
-        (rupeeVal >= 71 && rupeeVal <= 79 && without7Val >= 1 && without7Val <= 9)
-      ) {
-        return {
-          isMisread: true,
-          correctedPaise: without7Paise,
-          alternativePaise: amountPaise,
-          reason: `UPI payment Rupee symbol (₹) scanned as 7 ("7${without7Str}" → ₹${without7Val})`,
-          confidence: 0.98,
-        };
+  const subtotal = lines.find(line => /\bsub[ -]?total\b/i.test(line));
+  if (subtotal) {
+    const [base] = extractAmountCandidatesFromSlice(subtotal);
+    if (base) {
+      let due = base.paise;
+      for (const line of lines) {
+        if (!/\b(?:[cis]?gst|vat|tax|service charge|discount)\b/i.test(line)) continue;
+        const [adjustment] = extractAmountCandidatesFromSlice(line);
+        if (!adjustment) return { isMisread: false, confidence: 1 };
+        due += /discount/i.test(line) ? -adjustment.paise : adjustment.paise;
       }
-    } else {
-      // What if it was ₹1,000 scanned as "71,000"?
-      // Notice the comma is after two digits: "71,000", not "7,100"!
-      if (/(?:^|[^\d])7[1-9],\d{3}/.test(normalizedText)) {
-        return {
-          isMisread: true,
-          correctedPaise: without7Paise,
-          alternativePaise: amountPaise,
-          reason: `UPI payment Rupee symbol (₹) scanned as 7 ("7${without7Str}" → ₹${without7Val})`,
-          confidence: 0.96,
-        };
+      if (due === alternativePaise) {
+        return { isMisread: true, correctedPaise: due, alternativePaise: amountPaise,
+          reason: 'Matches the subtotal after adjustments', confidence: 0.98 };
       }
     }
   }
-
-  // -------------------------------------------------------------
-  // RULE 4: BILL & RECEIPT TOTAL LINES
-  // -------------------------------------------------------------
-  // When an amount starts with '7' on or adjacent to a Total/Amount/Paid keyword line:
-  const isTotalKeywordLine = lines.some(l => {
-    return (
-      /\b(?:total|amount|net|payable|paid|amt|bill|charge|sale|due|paying|debited)\b/i.test(l) &&
-      (l.includes(rupeeStr) || l.includes(`7${without7Str}`))
-    );
-  });
-
-  if (isTotalKeywordLine && !hasCommaRightAfter7) {
-    if (rupeeVal >= 710 && without7Val >= 10 && without7Val <= 50000) {
-      return {
-        isMisread: true,
-        correctedPaise: without7Paise,
-        alternativePaise: amountPaise,
-        reason: `Bill total Rupee symbol (₹) scanned as 7 ("7${without7Str}" → ₹${without7Val})`,
-        confidence: 0.95,
-      };
-    }
-  }
-
-  // -------------------------------------------------------------
-  // RULE 5: COMMON INDIAN DENOMINATION HEURISTIC (GENERAL SCAN)
-  // -------------------------------------------------------------
-  // Common Indian banknote / payment amounts: 10, 20, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 600, 700, 750, 800, 1000, 1200, 1500, 2000, 2500, 5000
-  const COMMON_DENOMINATIONS = [
-    10, 15, 20, 25, 30, 35, 40, 50, 60, 70, 75, 80, 90, 100, 120, 125, 150, 180, 200, 220, 250, 300,
-    350, 400, 450, 500, 600, 650, 700, 750, 800, 850, 900, 1000, 1100, 1200, 1500, 1800, 2000, 2500, 3000, 3500, 4000, 5000
-  ];
-
-  if (!hasCommaRightAfter7 && COMMON_DENOMINATIONS.includes(without7Val)) {
-    return {
-      isMisread: true,
-      correctedPaise: without7Paise,
-      alternativePaise: amountPaise,
-      reason: `Rupee symbol (₹) scanned as 7 from common denomination ("7${without7Str}" → ₹${without7Val})`,
-      confidence: 0.94,
-    };
-  }
-
-  // Fallback: If without7Val is plausible payment amount (10 to 5,000) and no comma right after 7
-  if (!hasCommaRightAfter7 && rupeeVal >= 710 && without7Val >= 10 && without7Val <= 5000) {
-    return {
-      isMisread: true,
-      correctedPaise: without7Paise,
-      alternativePaise: amountPaise,
-      reason: `Rupee symbol (₹) scanned as 7 ("7${without7Str}" → ₹${without7Val})`,
-      confidence: 0.90,
-    };
-  }
-
-  // Default fallback: keep original, but provide alternativePaise for UI toggle if needed
-  return {
-    isMisread: false,
-    alternativePaise: without7Paise,
-    reason: 'Possible Rupee symbol OCR confusion',
-    confidence: 0.5,
-  };
+  return { isMisread: false, alternativePaise, reason: 'Possible rupee symbol OCR confusion', confidence: 0.5 };
 }
 
 /**
@@ -666,17 +424,12 @@ export function parseUpiReceipt(text: string): ParsedPayment {
   // -------------------------------------------------------------
   let app: ParsedPayment['app'] = 'unknown';
 
-  if (
-    lower.includes('google pay') ||
-    lower.includes('gpay') ||
-    lower.includes('google transaction id') ||
-    lower.includes('google transaction') ||
-    lower.includes('cicag') ||
-    lower.includes('@okaxis') ||
-    lower.includes('@okhdfcbank') ||
-    lower.includes('@okicici') ||
-    lower.includes('@oksbi')
-  ) {
+  // A recipient VPA identifies a payee, not the app used to pay them.
+  const branding = lower.replace(/\S+@\S+/g, '');
+  const paperBill = /\b(?:tax invoice|gst invoice|grand total|subtotal|cash memo|bill no)\b/.test(branding);
+  if (paperBill) {
+    app = 'unknown';
+  } else if (/\b(?:google\s*pay|gpay|google transaction id)\b/.test(branding)) {
     app = 'gpay';
   } else if (
     lower.includes('phonepe') ||
@@ -696,7 +449,7 @@ export function parseUpiReceipt(text: string): ParsedPayment {
     lower.includes('@superaxis')
   ) {
     app = 'super.money';
-  } else if (lower.includes('cred') || lower.includes('@cred') || lower.includes('cred protect')) {
+  } else if (/\bcred\b/.test(branding)) {
     app = 'cred';
   } else if (lower.includes('amazon pay') || lower.includes('@apl') || lower.includes('@yapl')) {
     app = 'amazon_pay';
@@ -773,26 +526,12 @@ export function parseUpiReceipt(text: string): ParsedPayment {
   }
 
   // B. Check against Curated Brand Dataset if no explicit payment header
-  if (!receiverName) {
-    const allKnownBrands = [
-      ...FOOD_BRANDS,
-      ...GROCERY_BRANDS,
-      ...FUEL_BRANDS,
-      ...TRAVEL_TICKET_BRANDS,
-      ...STAY_BRANDS,
-      ...SHOPPING_BRANDS,
-      ...MEDICAL_BRANDS,
-    ];
-
-    for (const brand of allKnownBrands) {
-      const regex = new RegExp(`\\b${brand.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
-      if (regex.test(lower)) {
-        const matchedLine = lines.find(l => regex.test(l));
+  if (!receiverName && ANY_KNOWN_BRAND_REGEX.test(lower)) {
+    for (const matcher of COMPILED_BRAND_MATCHERS) {
+      if (matcher.regex.test(lower)) {
+        const matchedLine = lines.find(l => matcher.regex.test(l));
         if (matchedLine) {
-          receiverName = brand
-            .split(' ')
-            .map(w => w.charAt(0).toUpperCase() + w.slice(1))
-            .join(' ');
+          receiverName = matcher.title;
           receiverConfidence = 0.92;
           break;
         }
@@ -876,7 +615,7 @@ export function parseUpiReceipt(text: string): ParsedPayment {
   // Strategy 1: Final Bill / Invoice Total Keywords (Highest Priority for Bills)
   // Matches: Grand Total, G.Total, Net Payable, Net Amount, Amount Payable, Final Amount, Total Due, Total Amount, Sale Amount, Total (incl...)
   const finalTotalRegex =
-    /\b(?:grand\s*total|g\.?\s*total|gr\.?\s*total|gross\s*total|net\s*(?:payable|amount|amt|pay|bill)|payable\s*(?:amount|amt)|amount\s*(?:payable|to\s*pay)|final\s*(?:amount|total|payable|bill)|balance\s*due|total\s*(?:amount\s*due|amount|payable|due|bill|amt|value|charge)|bill\s*(?:amount|total|amt)|invoice\s*(?:total|amount|amt)|order\s*(?:total|amount)|check\s*total|sale\s*amount|total\s*\(incl)\b/i;
+    /\b(?:amount\s*paid|grand\s*total|g\.?\s*total|gr\.?\s*total|gross\s*total|net\s*(?:payable|amount|amt|pay|bill)|payable\s*(?:amount|amt)|amount\s*(?:payable|to\s*pay)|final\s*(?:amount|total|payable|bill)|balance\s*due|total\s*(?:amount\s*due|amount|payable|due|bill|amt|value|charge)|bill\s*(?:amount|total|amt)|invoice\s*(?:total|amount|amt)|order\s*(?:total|amount)|check\s*total|sale\s*amount|total\s*\(incl)\b/i;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -889,6 +628,13 @@ export function parseUpiReceipt(text: string): ParsedPayment {
       if (candidates.length > 0) {
         const chosen = candidates.find(c => c.hasDecimals) || candidates.find(c => c.raw.includes(',')) || candidates[0];
         amountPaise = chosen.paise;
+        amountConfidence = 0.99;
+        break;
+      }
+
+      const verified = columnTotal(lines, i);
+      if (verified !== undefined) {
+        amountPaise = verified;
         amountConfidence = 0.99;
         break;
       }
@@ -1235,24 +981,18 @@ export function parseUpiReceipt(text: string): ParsedPayment {
   // 6. CATEGORY INTELLIGENCE
   // -------------------------------------------------------------
   let suggestedCategory: ParsedPayment['suggestedCategory'] = 'General';
-  const categorySearchText = `${receiverName || ''} ${normalized}`.toLowerCase();
+  const categorySearchText = `${receiverName || ''} ${normalized}`;
 
-  const isInCategory = (brandList: string[]) => {
-    return brandList.some(b => categorySearchText.includes(b));
-  };
-
-  if (isInCategory(FOOD_BRANDS)) {
+  if (FOOD_CATEGORY_REGEX.test(categorySearchText)) {
     suggestedCategory = 'Food';
-  } else if (isInCategory(GROCERY_BRANDS)) {
+  } else if (GROCERY_CATEGORY_REGEX.test(categorySearchText)) {
     suggestedCategory = 'Groceries';
-  } else if (isInCategory(FUEL_BRANDS)) {
+  } else if (FUEL_CATEGORY_REGEX.test(categorySearchText)) {
     suggestedCategory = 'Fuel';
-  } else if (isInCategory(TRAVEL_TICKET_BRANDS)) {
+  } else if (TRAVEL_CATEGORY_REGEX.test(categorySearchText)) {
     suggestedCategory = 'Tickets';
-  } else if (isInCategory(STAY_BRANDS)) {
+  } else if (STAY_CATEGORY_REGEX.test(categorySearchText)) {
     suggestedCategory = 'Stay';
-  } else if (isInCategory(SHOPPING_BRANDS) || isInCategory(MEDICAL_BRANDS)) {
-    suggestedCategory = 'General';
   }
 
   return {

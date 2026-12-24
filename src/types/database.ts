@@ -25,7 +25,8 @@ export interface Trip {
   end_date?: string | null;
   currency?: string;
   status?: 'active' | 'settled' | 'archived';
-  trip_type?: 'group' | 'friend_split' | 'personal';
+  parent_group_id?: string | null;
+  trip_type?: 'trip' | 'group' | 'friend_split' | 'personal';
   friend_id?: string;
   image_url?: string | null;
   invite_code?: string;
@@ -37,6 +38,7 @@ export interface Trip {
 }
 
 export interface TripMember {
+  avatar_url?: string | null;
   id: string;
   trip_id: string;
   profile_id?: string;
@@ -61,6 +63,11 @@ export interface Invite {
 }
 
 export interface Expense {
+  allocationIssue?: 'payer' | 'participants';
+  syncState?: 'pending' | 'allocations' | 'confirmed' | 'unverified' | 'missingSplits' | 'edited';
+  localEditId?: string;
+  unverifiedSplits?: ExpenseSplit[];
+  createToken?: string;
   id: string;
   trip_id: string;
   paid_by: string; // profile_id or member_id

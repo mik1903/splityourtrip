@@ -5,7 +5,7 @@ import {
   findMyMember,
   normalizePhone,
 } from '../features/trips/useTripStore';
-import { TripMember } from '../types/database';
+import { Expense, Trip, TripMember } from '../types/database';
 
 export interface AnalyzedExpenseItem {
   id: string;
@@ -21,7 +21,10 @@ export interface AnalyzedExpenseItem {
   payerName: string;
   isMyExpense: boolean;
   currency: string;
-  mySharePaise: number;
+  // null means membership is unresolved. Zero is a known share.
+  mySharePaise: number | null;
+  allocationIssue?: Expense['allocationIssue'];
+  syncState?: Expense['syncState'];
   splits?: any[];
   involvedMemberKeys?: string[];
   involvedMemberNames?: string[];
@@ -48,120 +51,134 @@ export const SORT_OPTIONS = [
 
 export type SortOptionId = (typeof SORT_OPTIONS)[number]['id'];
 
+export type ExpenseSnapshot = Record<string, { members: TripMember[]; expenses: Expense[] }>;
+
+export async function readExpenseSnapshot(trips: Pick<Trip, 'id'>[]) {
+  const data: ExpenseSnapshot = {};
+  let complete = true;
+  await Promise.all([...new Set(trips.map(t => t.id))].map(async id => {
+    let saved: { members?: TripMember[]; expenses?: Expense[] } = {};
+    try {
+      const raw = await AppStorage.getItem(`@splityourtrip_local_details_${id}`);
+      if (raw) saved = JSON.parse(raw) || {};
+    } catch {}
+    // A saved empty list is authoritative after the last bill was deleted.
+    // The active trip store may still hold a previous view of that bill.
+    if (!Array.isArray(saved.members) || !Array.isArray(saved.expenses)) complete = false;
+    const members = Array.isArray(saved.members) ? saved.members :
+      useTripStore.getState().members.filter(m => m.trip_id === id);
+    const expenses = Array.isArray(saved.expenses) ? saved.expenses :
+      useTripStore.getState().expenses.filter(e => e.trip_id === id);
+    data[id] = { members, expenses: normalizeExpensesForTrip(expenses, members) };
+  }));
+  return { data, complete };
+}
+
+export function analyzeSnapshot(trips: Trip[], data: ExpenseSnapshot, userId?: string,
+  phone?: string, currency = 'INR') {
+  const unique = new Map(trips.map(t => [t.id, t]));
+  return [...unique.values()].flatMap(t => data[t.id] ?
+    analyzeTripExpenses(t, data[t.id].members, data[t.id].expenses, userId, phone, currency) : []);
+}
+
 export async function fetchAllTripsExpenses(
   userId?: string,
   currentUserPhone?: string,
   userCurrency = 'INR'
 ): Promise<AnalyzedExpenseItem[]> {
-  const currentTrips = useTripStore.getState().trips || [];
-  const seenTripIds = new Set<string>();
-  const uniqueTrips = currentTrips.filter(t => {
-    if (!t?.id || seenTripIds.has(t.id)) return false;
-    seenTripIds.add(t.id);
-    return true;
-  });
+  const trips = useTripStore.getState().trips;
+  const { data } = await readExpenseSnapshot(trips);
+  return analyzeSnapshot(trips, data, userId, currentUserPhone, userCurrency);
+}
 
+// The store also supports an anonymous offline guest. Reporting must wait for
+// the viewer's identity instead of attributing the guest admin's transactions.
+export function resolveExpenseViewer(members: TripMember[], userId?: string, phone?: string) {
+  if (!userId && !normalizePhone(phone)) return undefined;
+  return findMyMember(members, userId, phone);
+}
+
+export function analyzeTripExpenses(
+  t: Pick<Trip, 'id' | 'name' | 'currency'>,
+  tMembers: TripMember[],
+  normalizedExps: Expense[],
+  userId?: string,
+  currentUserPhone?: string,
+  userCurrency = 'INR'
+): AnalyzedExpenseItem[] {
   const items: AnalyzedExpenseItem[] = [];
+  const myMember = resolveExpenseViewer(tMembers, userId, currentUserPhone);
 
-  for (const t of uniqueTrips) {
-    let tMembers: TripMember[] = [];
-    let tExpenses: any[] = [];
+  for (const exp of normalizedExps) {
+    const rawDate = exp.date || exp.expense_date || exp.created_at || new Date().toISOString();
+    const dObj = new Date(rawDate);
+    const validDateObj = isNaN(dObj.getTime()) ? new Date() : dObj;
 
-    try {
-      const raw = await AppStorage.getItem(`@splityourtrip_local_details_${t.id}`);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        tMembers = Array.isArray(parsed.members) ? parsed.members : [];
-        tExpenses = Array.isArray(parsed.expenses) ? parsed.expenses : [];
-      }
-    } catch {}
+    const pMember = tMembers.find(
+      m => m.id === exp.paid_by || (m.profile_id && m.profile_id === exp.paid_by)
+    );
+    const payer = exp.payerName || pMember?.display_name || 'Member';
+    const payerName = !myMember && payer.trim().toLowerCase() === 'you' ? 'Member' : payer;
+    const isMyExpense = Boolean(
+      !exp.allocationIssue && myMember &&
+        (exp.paid_by === myMember.id ||
+          (myMember.profile_id && exp.paid_by === myMember.profile_id))
+    );
 
-    if (tMembers.length === 0) {
-      tMembers = useTripStore.getState().members.filter(m => m.trip_id === t.id);
+    const mySplit = myMember && exp.splits?.find(s =>
+      s.member_id === myMember.id || (myMember.profile_id && s.profile_id === myMember.profile_id)
+    );
+    const mySharePaise = myMember && !exp.allocationIssue ? Number(mySplit?.amount ?? mySplit?.share_amount ?? 0) : null;
+
+    const involvedMemberKeys = new Set<string>();
+    const involvedMemberNames = new Set<string>();
+
+    if (exp.paid_by) involvedMemberKeys.add(exp.paid_by);
+    if (pMember?.profile_id) involvedMemberKeys.add(pMember.profile_id);
+    if (pMember?.phone_number) involvedMemberKeys.add(normalizePhone(pMember.phone_number));
+    if (payerName) involvedMemberNames.add(payerName.toLowerCase());
+    if (isMyExpense) {
+      involvedMemberKeys.add('__current_user__');
+      involvedMemberNames.add('you');
     }
-    if (tExpenses.length === 0) {
-      tExpenses = useTripStore.getState().expenses.filter(e => e.trip_id === t.id);
-    }
 
-    const normalizedExps = normalizeExpensesForTrip(tExpenses, tMembers);
-    const myMember = findMyMember(tMembers, userId, currentUserPhone) || tMembers[0];
-
-    for (const exp of normalizedExps) {
-      const rawDate = exp.date || exp.expense_date || exp.created_at || new Date().toISOString();
-      const dObj = new Date(rawDate);
-      const validDateObj = isNaN(dObj.getTime()) ? new Date() : dObj;
-
-      const pMember = tMembers.find(
-        m => m.id === exp.paid_by || (m.profile_id && m.profile_id === exp.paid_by)
-      );
-      const payerName = exp.payerName || pMember?.display_name || 'Member';
-      const isMyExpense = Boolean(
-        myMember &&
-          (exp.paid_by === myMember.id ||
-            (myMember.profile_id && exp.paid_by === myMember.profile_id))
-      );
-
-      let mySharePaise = 0;
-      if (Array.isArray(exp.splits) && exp.splits.length > 0) {
-        const mySplit = exp.splits.find(
-          (s: any) =>
-            (myMember && s.member_id === myMember.id) ||
-            (myMember?.profile_id && s.profile_id === myMember.profile_id)
-        );
-        if (mySplit) {
-          mySharePaise = Number(mySplit.amount || mySplit.share_amount || 0);
+    if (Array.isArray(exp.splits)) {
+      for (const s of exp.splits) {
+        if (s.member_id) involvedMemberKeys.add(s.member_id);
+        if (s.profile_id) involvedMemberKeys.add(s.profile_id);
+        const sm = tMembers.find(m => m.id === s.member_id || (m.profile_id && m.profile_id === s.profile_id));
+        if (sm?.display_name && sm.display_name.trim().toLowerCase() !== 'you') {
+          involvedMemberNames.add(sm.display_name.toLowerCase());
         }
-      } else if (tMembers.length > 0) {
-        mySharePaise = Math.round((Number(exp.amount) || 0) / tMembers.length);
-      }
-
-      const involvedMemberKeys = new Set<string>();
-      const involvedMemberNames = new Set<string>();
-
-      if (exp.paid_by) involvedMemberKeys.add(exp.paid_by);
-      if (pMember?.profile_id) involvedMemberKeys.add(pMember.profile_id);
-      if (pMember?.phone_number) involvedMemberKeys.add(normalizePhone(pMember.phone_number));
-      if (payerName) involvedMemberNames.add(payerName.toLowerCase());
-      if (isMyExpense) {
-        involvedMemberKeys.add('__current_user__');
-        involvedMemberNames.add('you');
-      }
-
-      if (Array.isArray(exp.splits)) {
-        for (const s of exp.splits) {
-          if (s.member_id) involvedMemberKeys.add(s.member_id);
-          if (s.profile_id) involvedMemberKeys.add(s.profile_id);
-          const sm = tMembers.find(m => m.id === s.member_id || (m.profile_id && m.profile_id === s.profile_id));
-          if (sm?.display_name) involvedMemberNames.add(sm.display_name.toLowerCase());
-          if (sm?.phone_number) involvedMemberKeys.add(normalizePhone(sm.phone_number));
-          if (myMember && (s.member_id === myMember.id || (myMember.profile_id && s.profile_id === myMember.profile_id))) {
-            involvedMemberKeys.add('__current_user__');
-            involvedMemberNames.add('you');
-          }
+        if (sm?.phone_number) involvedMemberKeys.add(normalizePhone(sm.phone_number));
+        if (myMember && (s.member_id === myMember.id || (myMember.profile_id && s.profile_id === myMember.profile_id))) {
+          involvedMemberKeys.add('__current_user__');
+          involvedMemberNames.add('you');
         }
       }
-
-      items.push({
-        id: exp.id || `${t.id}-${Math.random()}`,
-        trip_id: t.id,
-        trip_name: t.name,
-        amount: Number(exp.amount) || 0,
-        description: exp.description || 'Expense',
-        category: exp.category || 'General',
-        payment_mode: exp.payment_mode || 'other',
-        dateStr: rawDate,
-        dateObj: validDateObj,
-        paid_by: exp.paid_by,
-        payerName,
-        isMyExpense,
-        currency: t.currency || userCurrency,
-        mySharePaise,
-        splits: exp.splits || [],
-        involvedMemberKeys: Array.from(involvedMemberKeys),
-        involvedMemberNames: Array.from(involvedMemberNames),
-      });
     }
+
+    items.push({
+      id: exp.id || `${t.id}-${Math.random()}`,
+      trip_id: t.id,
+      trip_name: t.name,
+      amount: Number(exp.amount) || 0,
+      description: exp.description || 'Expense',
+      category: exp.category || 'General',
+      payment_mode: exp.payment_mode || 'other',
+      dateStr: rawDate,
+      dateObj: validDateObj,
+      paid_by: exp.paid_by,
+      payerName,
+      isMyExpense,
+      currency: t.currency || userCurrency,
+      mySharePaise,
+      allocationIssue: exp.allocationIssue,
+      syncState: exp.syncState,
+      splits: exp.splits || [],
+      involvedMemberKeys: Array.from(involvedMemberKeys),
+      involvedMemberNames: Array.from(involvedMemberNames),
+    });
   }
-
   return items;
 }

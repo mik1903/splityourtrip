@@ -1,3 +1,5 @@
+import { searchContacts } from '../services/contactSearch';
+import { ledgerKind } from '../services/tripIdentity';
 import React, { useState, useMemo } from 'react';
 import {
   View,
@@ -47,31 +49,18 @@ export function ChangeEntityModal({
   const { colors, isDark } = useTheme();
   const { isSmall } = useResponsive();
   const { trips } = useTripStore();
-  const { contacts } = useContactsStore();
+  const { contacts, deviceContacts } = useContactsStore();
 
   const [activeTab, setActiveTab] = useState<TabType>('friends');
   const [searchQuery, setSearchQuery] = useState('');
 
   // 1. Filtered Friends
-  const filteredContacts = useMemo(() => {
-    const q = searchQuery.toLowerCase().trim();
-    if (!q) return contacts;
-    return contacts.filter(
-      c =>
-        (c.name && c.name.toLowerCase().includes(q)) ||
-        (c.phoneNumber && c.phoneNumber.includes(q))
-    );
-  }, [contacts, searchQuery]);
+  const filteredContacts = useMemo(()=>searchContacts(contacts,deviceContacts,searchQuery),[contacts,deviceContacts,searchQuery]);
 
   // 2. Filtered Group Trips
   const filteredTrips = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
-    const groupTrips = trips.filter(
-      t =>
-        t.trip_type !== 'friend_split' &&
-        !(t as any).is_friend_split &&
-        !t.name.toLowerCase().startsWith('split with ')
-    );
+    const groupTrips = trips.filter(t=>['group','trip'].includes(ledgerKind(t)));
     if (!q) return groupTrips;
     return groupTrips.filter(t => t.name.toLowerCase().includes(q));
   }, [trips, searchQuery]);
@@ -194,7 +183,7 @@ export function ChangeEntityModal({
           <TextInput
             style={[styles.searchInput, { color: colors.text }]}
             placeholder={
-              activeTab === 'friends' ? 'Search friends or contacts...' : 'Search group trips...'
+              activeTab === 'friends' ? 'Search friends or contacts...' : 'Search groups or trips...'
             }
             placeholderTextColor={colors.textMuted}
             value={searchQuery}
@@ -221,7 +210,7 @@ export function ChangeEntityModal({
                 <Ionicons name="people-outline" size={38} color={colors.textMuted} />
                 <Text style={[styles.emptyTitle, { color: colors.text }]}>No contacts found</Text>
                 <Text style={[styles.emptySubtitle, { color: colors.textSecondary }]}>
-                  {searchQuery ? `No results matching "${searchQuery}"` : 'Add friends from the Friends tab'}
+                  {searchQuery ? `No results matching "${searchQuery}"` : 'Search for a phone contact'}
                 </Text>
               </View>
             }

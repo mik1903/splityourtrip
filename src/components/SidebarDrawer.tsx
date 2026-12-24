@@ -1,3 +1,5 @@
+import PrivateImage from './PrivateImage';
+import { CURRENT_APP_VERSION } from '../services/appUpdateService';
 import React, { useRef, useEffect } from 'react';
 import {
   View,
@@ -193,7 +195,7 @@ export default function SidebarDrawer({ visible, onClose }: SidebarDrawerProps) 
           >
             <View style={[styles.avatar, { backgroundColor: colors.primary, overflow: 'hidden' }]}>
               {profile?.avatar_url && !avatarError ? (
-                <Image
+                <PrivateImage
                   source={{ uri: profile.avatar_url }}
                   style={{ width: '100%', height: '100%' }}
                   resizeMode="cover"
@@ -399,8 +401,8 @@ export default function SidebarDrawer({ visible, onClose }: SidebarDrawerProps) 
             ]}
           >
             <Text style={[styles.footerAppName, { color: colors.text }]}>Split Your Trip</Text>
-            <Text style={[styles.footerVersion, { color: colors.textMuted }]}>
-              v1.0.36 • Made with ❤️ by MJ Studios
+            <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.footerVersion, { color: colors.textMuted }]}>
+              v{CURRENT_APP_VERSION} • Made with ❤️ by MJ Studios
             </Text>
           </View>
         </Animated.View>

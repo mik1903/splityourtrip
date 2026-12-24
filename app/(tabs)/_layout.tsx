@@ -1,6 +1,10 @@
+import PrivateImage from '../../src/components/PrivateImage';
+import { tripLinkPath } from '../../src/services/tripLinks';
+import {InboxProvider,useInboxData} from '../../src/features/requests/useInbox';
+import {requestApi} from '../../src/features/requests/api';
 import React, { useState, useEffect } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, Image, Linking } from 'react-native';
-import { Tabs, useRouter } from 'expo-router';
+import { Tabs, useRouter, useGlobalSearchParams, useSegments } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from '../../src/components/common/LinearGradient';
 import { useTheme } from '../../src/theme/useThemeStore';
@@ -24,6 +28,13 @@ const LOGO_DARK_MODE = require('../../assets/images/logo-transparent.png');
 const LOGO_LIGHT_MODE = require('../../assets/images/logo-dark-transparent.png');
 
 export default function TabLayout() {
+  const viewer=useAuthStore(s=>s.user?.id)||'';
+  return <AccountTabs key={viewer} viewer={viewer}/>;
+}
+
+function AccountTabs({viewer}:{viewer:string}) {
+  const api=React.useMemo(()=>requestApi(viewer),[viewer]);
+  const inbox=useInboxData(viewer,api);
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
@@ -34,6 +45,14 @@ export default function TabLayout() {
   const isVoiceModalOpen = useTripStore(s => s.isVoiceModalOpen);
   const setVoiceModalOpen = useTripStore(s => s.setVoiceModalOpen);
   const [expenseModalVisible, setExpenseModalVisible] = useState(false);
+  const { openExpense } = useGlobalSearchParams<{ openExpense?: string }>();
+  const [section, screen] = useSegments();
+  useEffect(() => {
+    if (section !== '(tabs)' || screen || openExpense !== 'true') return;
+    router.setParams({ openExpense: undefined });
+    setExpenseModalVisible(true);
+  }, [section, screen, openExpense, router]);
+
   const [settleUpModalVisible, setSettleUpModalVisible] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [notifModalVisible, setNotifModalVisible] = useState(false);
@@ -112,7 +131,7 @@ export default function TabLayout() {
   useEffect(() => {
     let lastProcessedUrl: string | null = null;
     const handleUrl = (url: string | null) => {
-      if (!url || url === lastProcessedUrl) return;
+      if (!url || tripLinkPath(url) || url === lastProcessedUrl) return;
       lastProcessedUrl = url;
       const lower = url.toLowerCase();
       if (
@@ -154,7 +173,7 @@ export default function TabLayout() {
 
   const renderHeaderLeft = () => (
     <View style={styles.headerLeft}>
-      <Image
+      <PrivateImage
         key={isDark ? 'top-logo-dark' : 'top-logo-light'}
         source={isDark ? LOGO_DARK_MODE : LOGO_LIGHT_MODE}
         style={styles.appIcon}
@@ -192,6 +211,7 @@ export default function TabLayout() {
 
   return (
     <>
+      <InboxProvider value={inbox}>
       <Tabs
         screenOptions={{
           tabBarActiveTintColor: colors.primary,
@@ -220,33 +240,21 @@ export default function TabLayout() {
           headerRight: renderHeaderRight,
         }}
       >
-        {/* Tab 1: Friends (First) */}
-        <Tabs.Screen
-          name="friends"
-          options={{
-            title: 'Friends',
-            headerLeft: renderHeaderLeft,
-            headerRight: renderHeaderRight,
-            tabBarIcon: ({ color, size, focused }) => (
-              <Ionicons
-                name={focused ? 'people' : 'people-outline'}
-                size={size}
-                color={color}
-              />
-            ),
-          }}
-        />
+        <Tabs.Screen name="friends" options={{ href: null, title: 'Manage friends', headerLeft: () => (
+          <TouchableOpacity onPress={() => router.navigate('/(tabs)')} style={{padding:12}}>
+            <Ionicons name="arrow-back" size={24} color={colors.text}/>
+          </TouchableOpacity>
+        ) }} />
 
-        {/* Tab 2: Trips (Second) */}
         <Tabs.Screen
           name="index"
           options={{
-            title: 'Trips',
+            title: 'Expense',
             headerLeft: renderHeaderLeft,
             headerRight: renderHeaderRight,
             tabBarIcon: ({ color, size, focused }) => (
               <Ionicons
-                name={focused ? 'airplane' : 'airplane-outline'}
+                name={focused ? 'wallet' : 'wallet-outline'}
                 size={size}
                 color={color}
               />
@@ -254,6 +262,19 @@ export default function TabLayout() {
           }}
         />
 
+        <Tabs.Screen name="requests" options={{
+          title:'Requests',
+          tabBarActiveTintColor:isDark?'#FF9A97':colors.secondary,
+          tabBarIcon:({color,size,focused})=>(
+            <View>
+              <Ionicons name={focused?'file-tray':'file-tray-outline'} size={size} color={color}/>
+              {inbox.count>0 && <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72}
+                style={{position:'absolute',top:-5,right:-10,backgroundColor:colors.secondary,color:'white',
+                  fontSize:scaleFont(10),minWidth:17,textAlign:'center',lineHeight:17,borderRadius:9,
+                  overflow:'hidden',paddingHorizontal:3,fontWeight:'700'}}>{inbox.count>99?'99+':inbox.count}</Text>}
+            </View>
+          )
+        }}/>
         {/* Tab 3: Center Elevated Add Expense Action Button */}
         <Tabs.Screen
           name="center-action"
@@ -269,6 +290,8 @@ export default function TabLayout() {
             tabBarButton: () => (
               <View style={styles.centerButtonWrapper}>
                 <TouchableOpacity
+                  accessibilityRole="button"
+                  accessibilityLabel="Add expense"
                   style={styles.centerFab}
                   onPress={() => setExpenseModalVisible(true)}
                   activeOpacity={0.88}
@@ -329,7 +352,7 @@ export default function TabLayout() {
                       alignItems: 'center',
                     }}
                   >
-                    <Image
+                    <PrivateImage
                       source={{ uri: profile.avatar_url }}
                       style={{ width: '100%', height: '100%' }}
                       resizeMode="cover"
@@ -348,6 +371,7 @@ export default function TabLayout() {
           }}
         />
       </Tabs>
+      </InboxProvider>
 
       {/* Sidebar Drawer (slides from right, animated X inside modal overlay) */}
       <SidebarDrawer

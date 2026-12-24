@@ -306,6 +306,8 @@ export const debouncedFetchFriendsSummary = (userId?: string, delayMs = 1500) =>
   }, delayMs);
 };
 
+let contactSession = 0;
+
 export const useContactsStore = create<ContactsState>((set, get) => ({
   contacts: [],
   deviceContacts: [],
@@ -319,6 +321,10 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
   lastSyncedAt: null,
 
   clearContacts: () => {
+    contactSession++;
+    deviceContactNamesByPhone.clear();
+    if (debouncedFriendsSummaryTimer) clearTimeout(debouncedFriendsSummaryTimer);
+    debouncedFriendsSummaryTimer = null;
     set({
       contacts: [],
       deviceContacts: [],
@@ -333,11 +339,13 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
   },
 
   fetchFriendsSummary: async (userId?: string) => {
+    const session = contactSession;
     try {
       const { useAuthStore } = require('../auth/useAuthStore');
       const authState = useAuthStore.getState();
       const targetId = userId || authState.user?.id || authState.profile?.id;
-      if (!targetId) return get().friendsSummary;
+      const active = () => session === contactSession && useAuthStore.getState().user?.id === targetId;
+      if (!targetId || !active()) return get().friendsSummary;
 
       let myUserName: string | null = null;
       let myUserPhone: string | null = null;
@@ -354,7 +362,7 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
           const rawCache = await AppStorage.getItem(cacheKey);
           if (rawCache) {
             const parsed = JSON.parse(rawCache);
-            if (parsed && Array.isArray(parsed.friends) && parsed.friends.length > 0) {
+            if (active() && parsed?.directOnly === true && parsed.verifiedFor === targetId && Array.isArray(parsed.friends) && parsed.friends.length > 0) {
               const sanitizedCached = parsed.friends.filter((f: any) =>
                 !isSelfContact(f, { id: targetId, name: myUserName, phone: myUserPhone })
               );
@@ -372,8 +380,10 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
         } catch {}
       }
 
+      if (!active()) return get().friendsSummary;
       const { fetchFriendsSummaryApi } = require('../../services/friendsApi');
       const summaryRes = await fetchFriendsSummaryApi(targetId);
+      if (!active()) return get().friendsSummary;
 
       const existing = get().contacts;
       const apiFriends = summaryRes.friends || [];
@@ -395,8 +405,8 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
         const existingMatch = existing.find(e =>
           (f.id && e.id === f.id) ||
           (f.profileId && e.profileId === f.profileId) ||
-          (normPhone && (e.cleanPhone === normPhone || normalizePhone(e.phoneNumber) === normPhone)) ||
-          normalizeNameForMatch(e.name) === normalizeNameForMatch(f.name)
+          (normPhone && !e.profileId && !f.profileId &&
+            (e.cleanPhone === normPhone || normalizePhone(e.phoneNumber) === normPhone))
         );
 
         // Resolve Contact Name: device contact name > f.name (from API) > existing contact name (if not self and not placeholder)
@@ -410,7 +420,7 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
         const resolvedName = savedContactName || safeFName || safeExistingName || (f.profileId ? 'Friend' : f.name);
 
         const canonicalId = f.profileId || f.id || existingMatch?.id || `friend_${cleanName}`;
-        if (!seenIds.has(canonicalId) && !seenNames.has(cleanName)) {
+        if (!seenIds.has(canonicalId)) {
           seenIds.add(canonicalId);
           seenNames.add(cleanName);
           if (normPhone) seenPhones.add(normPhone);
@@ -424,7 +434,7 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
             cleanPhone: normPhone || existingMatch?.cleanPhone,
             avatarUrl: f.avatarUrl || existingMatch?.avatarUrl,
             isRegistered: f.isRegistered || Boolean(existingMatch?.isRegistered),
-            defaultTripId: f.defaultTripId || existingMatch?.defaultTripId,
+            defaultTripId: f.defaultTripId,
             unseenMessagesCount: f.unseenMessagesCount || 0,
             lastMessageAt: f.lastMessageAt,
           });
@@ -440,7 +450,7 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
 
         const isAlreadyAdded =
           seenIds.has(canonicalId) ||
-          seenNames.has(cleanName) ||
+          (!normPhone && seenNames.has(cleanName)) ||
           (normPhone && seenPhones.has(normPhone));
 
         if (!isAlreadyAdded) {
@@ -489,6 +499,7 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
         }
       } catch {}
 
+      if (!active()) return get().friendsSummary;
       const newTotals = {
         totalOwedToYouPaise: summaryRes.totalOwedToYouPaise,
         totalYouOwePaise: summaryRes.totalYouOwePaise,
@@ -533,6 +544,7 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
 
       return newTotals;
     } catch (err: any) {
+      if (session !== contactSession) return get().friendsSummary;
       console.log('fetchFriendsSummary notice:', err?.message);
       set({ isLoading: false });
       return get().friendsSummary;
@@ -596,30 +608,31 @@ export const useContactsStore = create<ContactsState>((set, get) => ({
       const nameMap: Record<string, string> = {};
 
       for (const dc of rawDeviceContacts) {
-        const name = dc.name?.trim();
-        if (!name) continue;
+        for (const entry of dc.phoneNumbers?.length ? dc.phoneNumbers : [{}]) {
+          const phone = entry.number;
+          const name = dc.name?.trim() || phone;
+          if (!name) continue;
+          const norm = normalizePhone(phone);
 
-        const phone = dc.phoneNumbers?.[0]?.number;
-        const norm = normalizePhone(phone);
+          if (norm) {
+            deviceContactNamesByPhone.set(norm, name);
+            nameMap[norm] = name;
+          }
 
-        if (norm) {
-          deviceContactNamesByPhone.set(norm, name);
-          nameMap[norm] = name;
+          if (norm && seenPhones.has(norm)) continue;
+          if (!norm && seenNames.has(name.toLowerCase())) continue;
+
+          if (norm) seenPhones.add(norm);
+          seenNames.add(name.toLowerCase());
+
+          mappedContacts.push({
+            id: `device_${dc.id || name}_${norm}`,
+            name,
+            phoneNumber: phone,
+            cleanPhone: norm,
+            isRegistered: false,
+          });
         }
-
-        if (norm && seenPhones.has(norm)) continue;
-        if (!norm && seenNames.has(name.toLowerCase())) continue;
-
-        if (norm) seenPhones.add(norm);
-        seenNames.add(name.toLowerCase());
-
-        mappedContacts.push({
-          id: dc.id || `contact_${name}_${norm}`,
-          name,
-          phoneNumber: phone,
-          cleanPhone: norm,
-          isRegistered: false,
-        });
       }
 
       try {

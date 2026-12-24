@@ -1,3 +1,5 @@
+import { searchContacts } from '../services/contactSearch';
+import { ledgerKind } from '../services/tripIdentity';
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   View,
@@ -40,7 +42,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
   const { trips, createTrip, addMember, findOrCreateFriendSplitTrip, getOrCreatePersonalTrip, isLoading: tripsLoading } = useTripStore();
-  const { contacts, deviceContacts, isLoading: contactsLoading, initContacts, addManualFriend } = useContactsStore();
+  const { contacts, deviceContacts, hasPermission, isLoading: contactsLoading, initContacts, addManualFriend } = useContactsStore();
   const { user, profile } = useAuthStore();
 
   const [step, setStep] = useState<StepMode>('choose_type');
@@ -88,13 +90,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
   const groupTripsOnly = useMemo(() => {
     const seenIds = new Set<string>();
     return trips.filter(t => {
-      if (
-        t.trip_type === 'friend_split' ||
-        (t as any).is_friend_split ||
-        t.name.toLowerCase().startsWith('split with ')
-      ) {
-        return false;
-      }
+      if (!['group','trip'].includes(ledgerKind(t)) || (t.status && t.status !== 'active')) return false;
       if (seenIds.has(t.id)) return false;
       seenIds.add(t.id);
       return true;
@@ -123,30 +119,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
   }, [loadingMoreTrips, tripsVisibleCount, filteredTrips.length]);
 
   // Filtered friends for picker
-  const filteredFriends = useMemo(() => {
-    if (!searchQuery.trim()) return contacts;
-    const q = searchQuery.toLowerCase().trim();
-    const chatMatches = contacts.filter(
-      c =>
-        c.name.toLowerCase().includes(q) ||
-        (c.phoneNumber && c.phoneNumber.includes(q))
-    );
-    const seenPhones = new Set<string>();
-    const seenNames = new Set<string>();
-    chatMatches.forEach(c => {
-      seenNames.add(c.name.trim().toLowerCase());
-      if (c.cleanPhone) seenPhones.add(c.cleanPhone);
-    });
-
-    const deviceMatches = (deviceContacts || []).filter(dc => {
-      const name = dc.name.trim().toLowerCase();
-      if (seenNames.has(name)) return false;
-      if (dc.cleanPhone && seenPhones.has(dc.cleanPhone)) return false;
-      return name.includes(q) || (dc.phoneNumber && dc.phoneNumber.includes(q));
-    });
-
-    return [...chatMatches, ...deviceMatches];
-  }, [contacts, deviceContacts, searchQuery]);
+  const filteredFriends = useMemo(()=>searchContacts(contacts,deviceContacts,searchQuery),[contacts,deviceContacts,searchQuery]);
 
   const paginatedFriends = useMemo(
     () => filteredFriends.slice(0, friendsVisibleCount),
@@ -282,7 +255,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                 : 'Split with a Friend'}
             </Text>
 
-            <TouchableOpacity style={styles.closeButton} onPress={handleClose}>
+            <TouchableOpacity accessibilityRole="button" accessibilityLabel="Close expense menu" style={styles.closeButton} onPress={handleClose}>
               <Ionicons name="close" size={24} color={colors.textSecondary} />
             </TouchableOpacity>
           </View>
@@ -331,10 +304,10 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                 </View>
                 <View style={styles.choiceTextContainer}>
                   <Text style={[styles.choiceTitle, { color: colors.text }]}>
-                    Add to a Trip
+                    Add to a Group or Trip
                   </Text>
                   <Text style={[styles.choiceDesc, { color: colors.textSecondary }]}>
-                    Split among members of a group trip ({groupTripsOnly.length} active {groupTripsOnly.length === 1 ? 'trip' : 'trips'})
+                    Split with members of a group or trip
                   </Text>
                 </View>
                 <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
@@ -675,7 +648,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                       </View>
                       <View style={{ flex: 1 }}>
                         <Text style={[styles.itemTitle, { color: colors.text }]}>
-                          {trip.name}
+                          {ledgerKind(trip)==='group' ? 'Group' : 'Trip'} · {trip.name}
                         </Text>
                         <Text style={[styles.itemSubtitle, { color: colors.textSecondary }]}>
                           {trip.currency || 'INR'} • {new Date(trip.created_at).toLocaleDateString()}
@@ -828,6 +801,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                 />
               </View>
 
+              {!hasPermission && <Text style={{color:colors.primary,padding:10}} onPress={()=>initContacts(true)}>Allow phone contacts</Text>}
               {isProcessing || (contactsLoading && paginatedFriends.length === 0) ? (
                 <View style={styles.emptyContainer}>
                   <ActivityIndicator size="large" color={colors.primary} />

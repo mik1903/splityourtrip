@@ -1,3 +1,4 @@
+import PrivateImage from '../../../src/components/PrivateImage';
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   View,
@@ -20,7 +21,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
-import { useTripStore, TripMember } from '../../../src/features/trips/useTripStore';
+import { useTripStore, TripMember, findMyMember } from '../../../src/features/trips/useTripStore';
 import { useAuthStore } from '../../../src/features/auth/useAuthStore';
 import { useTheme } from '../../../src/theme/useThemeStore';
 import { useContactsStore } from '../../../src/features/contacts/useContactsStore';
@@ -69,14 +70,9 @@ export default function TripSettingsScreen() {
   const trip = trips.find(t => t.id === id) || (activeTrip?.id === id ? activeTrip : null);
   const tripMembers = allMembers.filter(m => m.trip_id === id);
 
-  const currentMember = tripMembers.find(
-    m => user?.id && (m.profile_id === user.id || m.user_id === user.id)
-  );
-  const isTripCreator = trip?.created_by === user?.id;
-  const isAdmin =
-    currentMember?.role === 'admin' ||
-    isTripCreator ||
-    tripMembers.length === 0;
+  const currentMember = findMyMember(tripMembers, user?.id, profile?.phone_number);
+  const isTripCreator = Boolean(user?.id && trip?.created_by === user.id);
+  const isAdmin = currentMember?.role === 'admin' || isTripCreator;
 
   const [tripName, setTripName] = useState(trip?.name || '');
   const [description, setDescription] = useState(trip?.description || '');
@@ -119,10 +115,9 @@ export default function TripSettingsScreen() {
   const [isLinking, setIsLinking] = useState(false);
 
   useEffect(() => {
-    if (id && !trip) {
-      loadTripDetails(id);
-    }
-  }, [id, trip]);
+    // A direct settings link can have a cached trip but no loaded roster.
+    if (id) void loadTripDetails(id);
+  }, [id, loadTripDetails]);
 
   useEffect(() => {
     if (trip) {
@@ -376,16 +371,18 @@ export default function TripSettingsScreen() {
 
     Alert.alert(
       'Complete Trip',
-      `Are you sure you want to mark "${tripName}" as Completed? This will set its status to Completed & Settled in the database.`,
+      trip?.trip_type === 'trip'
+        ? 'Closing sends outstanding payment requests to each eligible pair in private chat. Guests and blocked pairs are skipped. Personal balances stay unchanged.'
+        : 'Mark this group complete? No private requests will be sent.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Complete Trip',
           onPress: async () => {
             setIsSaving(true);
-            setStatus('settled');
             try {
               await updateTrip(id, { status: 'settled' });
+              setStatus('settled');
               Alert.alert('Trip Completed', `"${tripName}" has been successfully marked as completed in the database.`);
             } catch (e: any) {
               Alert.alert('Error', e?.message || 'Could not complete trip.');
@@ -746,7 +743,7 @@ export default function TripSettingsScreen() {
                       {tripName || 'Trip'}
                     </Text>
                   </View>
-                  <Image
+                  <PrivateImage
                     source={{ uri: imageUrl }}
                     style={styles.coverImage}
                     onError={(e) => {
@@ -1015,7 +1012,7 @@ export default function TripSettingsScreen() {
                         borderColor: isSelected ? colors.primary : colors.border,
                       },
                     ]}
-                    onPress={() => setStatus(s)}
+                    onPress={() => s === 'settled' && trip?.trip_type === 'trip' && trip.status !== 'settled' ? handleToggleCompleteTrip() : setStatus(s)}
                   >
                     <Text
                       style={[
@@ -1106,7 +1103,7 @@ export default function TripSettingsScreen() {
                     ]}
                   >
                     {(isSelf && profile?.avatar_url) || (m as any).avatar_url ? (
-                      <Image
+                      <PrivateImage
                         source={{
                           uri: (isSelf ? profile?.avatar_url : (m as any).avatar_url) || '',
                         }}
@@ -1253,7 +1250,7 @@ export default function TripSettingsScreen() {
               <Text style={[styles.sectionSub, { color: colors.textSecondary, marginBottom: 14 }]} allowFontScaling={false}>
                 {status === 'settled'
                   ? 'This trip is currently marked as Completed & Settled in the database. All members can view the finalized balances.'
-                  : 'As an admin, you can mark this trip as completed once all expenses are settled. This is saved directly to the database.'}
+                  : 'Closing a trip sends private payment reminders for outstanding balances. Group closures do not send reminders.'}
               </Text>
 
               <TouchableOpacity

@@ -5,12 +5,12 @@ import Constants from 'expo-constants';
 export const CURRENT_APP_VERSION =
   Application.nativeApplicationVersion ||
   Constants.expoConfig?.version ||
-  '1.0.82';
+  '1.0.85';
 export const CURRENT_BUILD_NUMBER = Number(
   Application.nativeBuildVersion ||
   Constants.expoConfig?.android?.versionCode ||
   Constants.expoConfig?.ios?.buildNumber ||
-  82
+  85
 );
 
 export const PLAY_STORE_PACKAGE = 'com.splityourtrip';
@@ -240,43 +240,45 @@ export async function checkForAppUpdates(): Promise<AppUpdateInfo> {
     } catch {}
   }
 
-  // 3. Fallback: Query GitHub Releases
-  try {
-    const res = await fetch(GITHUB_LATEST_RELEASE_URL, {
-      headers: {
-        Accept: 'application/vnd.github.v3+json',
-        'User-Agent': 'SplitYourTrip-MobileApp',
-      },
-    });
+  // APK releases must never override the iOS App Store listing.
+  if (Platform.OS !== 'ios') {
+    try {
+      const res = await fetch(GITHUB_LATEST_RELEASE_URL, {
+        headers: {
+          Accept: 'application/vnd.github.v3+json',
+          'User-Agent': 'SplitYourTrip-MobileApp',
+        },
+      });
 
-    if (res.ok) {
-      const data = await res.json();
-      const tag = data.tag_name || data.name || '';
-      const parsed = parseReleaseTag(tag);
-      if (parsed.version) {
-        latestVersion = parsed.version;
-      }
-      if (parsed.buildNumber) {
-        latestBuildNumber = parsed.buildNumber;
-      }
-      releaseTitle = data.name || tag;
-      releaseNotes = data.body || '';
-      publishedAt = data.published_at;
+      if (res.ok) {
+        const data = await res.json();
+        const tag = data.tag_name || data.name || '';
+        const parsed = parseReleaseTag(tag);
+        if (parsed.version) {
+          latestVersion = parsed.version;
+        }
+        if (parsed.buildNumber) {
+          latestBuildNumber = parsed.buildNumber;
+        }
+        releaseTitle = data.name || tag;
+        releaseNotes = data.body || '';
+        publishedAt = data.published_at;
 
-      if (Array.isArray(data.assets)) {
-        const apkAsset = data.assets.find(
-          (a: any) =>
-            typeof a.name === 'string' &&
-            a.name.endsWith('.apk') &&
-            !a.name.includes('debug')
-        );
-        if (apkAsset?.browser_download_url) {
-          directApkUrl = apkAsset.browser_download_url;
+        if (Array.isArray(data.assets)) {
+          const apkAsset = data.assets.find(
+            (a: any) =>
+              typeof a.name === 'string' &&
+              a.name.endsWith('.apk') &&
+              !a.name.includes('debug')
+          );
+          if (apkAsset?.browser_download_url) {
+            directApkUrl = apkAsset.browser_download_url;
+          }
         }
       }
+    } catch (err) {
+      console.log('[AppUpdateService] GitHub check error:', err);
     }
-  } catch (err) {
-    console.log('[AppUpdateService] GitHub check error:', err);
   }
 
   const isVersionGreater = compareVersions(latestVersion, CURRENT_APP_VERSION) > 0;

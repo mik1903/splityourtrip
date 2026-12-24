@@ -1,3 +1,4 @@
+import { ledgerKind } from '../../../src/services/tripIdentity';
 import React, { useEffect } from 'react';
 import { View, StyleSheet, StatusBar } from 'react-native';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
@@ -49,9 +50,7 @@ export default function TripDetailScreen() {
     profile?.phone_number || (user as any)?.phone || (user as any)?.user_metadata?.phone_number;
 
   const isSingleSplit =
-    trip.trip_type === 'friend_split' ||
-    trip.name.toLowerCase().startsWith('split with ') ||
-    (members.length === 2 && !trip.image_url);
+    ledgerKind(trip) === 'friend_split';
 
   const myMember = findMyMember(members, user?.id, currentUserPhone);
   const otherMember = members.find(m => !myMember || m.id !== myMember.id);
@@ -84,23 +83,7 @@ export default function TripDetailScreen() {
             : `${members.length} members · ${expenses.length} expenses`
         }
         avatarText={isSingleSplit ? cleanTitle.charAt(0).toUpperCase() : undefined}
-        friendId={
-          isSingleSplit
-            ? (() => {
-                const isKushTrip =
-                  trip.name.toLowerCase().includes('kush') ||
-                  cleanTitle.toLowerCase().includes('kush');
-                const candidateId =
-                  otherMember?.profile_id ||
-                  otherMember?.id ||
-                  trip.friend_id;
-                if (isKushTrip && candidateId === '5b03f26b-7b9e-47e1-89a4-895d76b28332') {
-                  return 'b938dd7c-c0bd-4a7a-9747-dfa70b7413d0';
-                }
-                return candidateId;
-              })()
-            : undefined
-        }
+        friendId={isSingleSplit ? otherMember?.profile_id || otherMember?.user_id || otherMember?.id : undefined}
         friendPhone={isSingleSplit ? (otherMember?.phone_number || undefined) : undefined}
         isGroup={!isSingleSplit}
         showHeader={true}
