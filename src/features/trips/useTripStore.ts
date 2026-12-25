@@ -4053,7 +4053,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         currency: trip?.currency || 'INR',
         paid_by_name: exp.payerName || 'Member',
         paid_by_id: exp.paid_by || '',
-        split_count: exp.splits?.length || 0,
+        split_count: expenseCardSplit(exp).split_count,
         is_paused: true,
         is_disputed: true,
         status: 'paused',

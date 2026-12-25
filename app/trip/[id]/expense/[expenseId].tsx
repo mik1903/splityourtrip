@@ -651,6 +651,22 @@ export default function BillDetailScreen() {
 
   const isPaused = Boolean(expense.is_paused || expense.status === 'paused' || expense.is_disputed);
 
+  const currentUserId = user?.id || 'local_user';
+  const isCreatedByMe = Boolean(
+    expense.created_by &&
+      (expense.created_by === currentUserId ||
+        (myMember &&
+          (expense.created_by === myMember.id ||
+            (myMember.profile_id && expense.created_by === myMember.profile_id) ||
+            (myMember.user_id && expense.created_by === myMember.user_id))))
+  );
+  const isPaidByMe = Boolean(
+    myMember &&
+      (expense.paid_by === myMember.id ||
+        (myMember.profile_id && expense.paid_by === myMember.profile_id))
+  );
+  const canDispute = !isCreatedByMe && !(!expense.created_by && isPaidByMe);
+
   const handleConfirmDispute = async () => {
     if (!expense) return;
     const finalReason = disputeReason.trim() || selectedDisputeChip;
@@ -1333,26 +1349,28 @@ export default function BillDetailScreen() {
 
           {/* Dispute / Disagree Action Section */}
           {!isPaused ? (
-            <View style={styles.disputeActionSection}>
-              <TouchableOpacity
-                style={[
-                  styles.disputeActionBtn,
-                  { backgroundColor: '#FEF3C7', borderColor: '#F59E0B' },
-                ]}
-                onPress={() => {
-                  setDisputeReason('');
-                  setSelectedDisputeChip('Incorrect amount');
-                  setDisputeModalOpen(true);
-                }}
-                activeOpacity={0.8}
-              >
-                <Ionicons name="alert-circle-outline" size={18} color="#D97706" />
-                <Text style={styles.disputeActionBtnText}>Disagree with this Bill / Dispute</Text>
-              </TouchableOpacity>
-              <Text style={[styles.disputeActionHelpText, { color: colors.textSecondary }]}>
-                Disputing this bill temporarily pauses the payment and excludes it from trip balances until resolved.
-              </Text>
-            </View>
+            canDispute ? (
+              <View style={styles.disputeActionSection}>
+                <TouchableOpacity
+                  style={[
+                    styles.disputeActionBtn,
+                    { backgroundColor: '#FEF3C7', borderColor: '#F59E0B' },
+                  ]}
+                  onPress={() => {
+                    setDisputeReason('');
+                    setSelectedDisputeChip('Incorrect amount');
+                    setDisputeModalOpen(true);
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <Ionicons name="alert-circle-outline" size={18} color="#D97706" />
+                  <Text style={styles.disputeActionBtnText}>Disagree with this Bill / Dispute</Text>
+                </TouchableOpacity>
+                <Text style={[styles.disputeActionHelpText, { color: colors.textSecondary }]}>
+                  Disputing this bill temporarily pauses the payment and excludes it from {isFriendSplitTrip ? 'direct split' : 'trip'} balances until resolved.
+                </Text>
+              </View>
+            ) : null
           ) : (
             <View style={styles.disputeActionSection}>
               <TouchableOpacity

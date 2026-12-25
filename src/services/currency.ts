@@ -45,8 +45,9 @@ export function formatCurrencyAmount(amountPaise: number, currencyCode?: string 
       currency: info.code,
     }).resolvedOptions().maximumFractionDigits;
   } catch {}
+  const hasFraction = fractionDigits > 0 && Math.abs(Math.round(amountPaise)) % 100 !== 0;
   const units = unitsValue.toLocaleString(undefined, {
-    minimumFractionDigits: 0,
+    minimumFractionDigits: hasFraction ? fractionDigits : 0,
     maximumFractionDigits: fractionDigits,
   });
   return `${info.symbol} ${units}`;

@@ -40,6 +40,7 @@ import {
 import { AppStorage } from '../../../src/lib/storage';
 import { generateSettlementWhatsAppMessage } from '../../../src/services/shareMessage';
 import { calculateSettlement } from '../../../src/services/settle';
+import { expenseCardSplit } from '../../../src/services/split';
 import { formatCurrencyAmount } from '../../../src/services/currency';
 import { theme } from '../../../src/theme/colors';
 import { useTheme } from '../../../src/theme/useThemeStore';
@@ -229,9 +230,8 @@ export default function TripInfoScreen() {
   const friendSharedExpenses = React.useMemo(()=>isFriendSplit && viewer
     ? normalizeExpensesForTrip(expenses,members).map(exp=>{
         const isMine=exp.paid_by===viewer.id;
-        const share=exp.splits?.find((s: {member_id?: string | null})=>s.member_id===viewer.id)?.amount ?? 0;
-        return {...exp,isMine,trip_name:'Direct Split',split_count:exp.splits?.length,
-          payerName:isMine?'You':cleanFriendName,impact_paise:(isMine?exp.amount:0)-share};
+        return {...exp,isMine,trip_name:'Direct Split',
+          payerName:isMine?'You':cleanFriendName,...expenseCardSplit(exp,viewer.id)};
       })
     : [],[isFriendSplit,viewer,expenses,members,cleanFriendName]);
 

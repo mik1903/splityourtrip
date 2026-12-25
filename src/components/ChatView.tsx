@@ -3631,6 +3631,17 @@ export default function ChatView({
                         matchedTripExp?.status === 'paused' ||
                         matchedTripExp?.is_disputed
                       );
+                      const isOwnBill = Boolean(
+                        (matchedTripExp?.created_by &&
+                          (matchedTripExp.created_by === currentUserId ||
+                            (user?.id && matchedTripExp.created_by === user.id) ||
+                            (myMember &&
+                              (matchedTripExp.created_by === myMember.id ||
+                                (myMember.profile_id && matchedTripExp.created_by === myMember.profile_id) ||
+                                (myMember.user_id && matchedTripExp.created_by === myMember.user_id))))) ||
+                          (!matchedTripExp?.created_by &&
+                            resolveExpensePayerName(matchedTripExp || exp) === 'You')
+                      );
                       return (
                         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                           {isCardPaused ? (
@@ -3641,7 +3652,7 @@ export default function ChatView({
                               <Ionicons name="list" size={12} color={isDark ? '#FBBF24' : '#D97706'} />
                               <Text style={[styles.pausedListBtnText, { color: isDark ? '#FBBF24' : '#D97706' }]}>Paused List</Text>
                             </TouchableOpacity>
-                          ) : (
+                          ) : !isOwnBill ? (
                             <TouchableOpacity
                               style={[styles.disagreeBtn, { backgroundColor: isDark ? 'rgba(201, 161, 91, 0.16)' : '#FEF3C7', borderColor: isDark ? 'rgba(245, 158, 11, 0.45)' : '#F59E0B' }]}
                               onPress={() => handleOpenDisputeModal(exp, item)}
