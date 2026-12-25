@@ -95,6 +95,7 @@ import { getFriendSettings } from '../services/friendSettings';
 import { useUpiPaymentStore } from '../features/settlements/useUpiPaymentStore';
 import { isTripBlockedBilateral } from '../services/blockService';
 import { expenseCardSplit, splitLabel } from '../services/split';
+import { dedupeDisputeMessages, getMessageDisputeKind } from '../services/disputeMessage';
 import { TripMessage, TripMember, PaymentMode } from '../types/database';
 import { scaleFont, moderateScale, isSmallDevice } from '../theme/responsive';
 import { useNotificationStore } from '../features/notifications/useNotificationStore';
@@ -282,19 +283,19 @@ export default function ChatView({
   const [outboxQueue, setOutboxQueue] = useState<OutboxMessageItem[]>([]);
   const [isNetOnline, setIsNetOnline] = useState(true);
 
-  // Subscribe to persistent Outbox queue & passive network status (eliminates 4s polling flood)
+  // Subscribe to persistent Outbox queue & passive network status (no idle polling)
   useEffect(() => {
     const unsub = chatOutbox.subscribe(q => {
       setOutboxQueue(q.filter(item => !item.tripId || item.tripId === tripId));
     });
 
-    // Check connectivity on mount
-    chatOutbox.isOnline().then(online => setIsNetOnline(online));
-
-    // Passive listener: check when app returns to foreground
+    // Passive listener: check network and catch up messages when app returns to foreground
     const appStateSub = AppState.addEventListener('change', state => {
       if (state === 'active') {
         chatOutbox.isOnline(true).then(online => setIsNetOnline(online));
+        if (tripId) {
+          useTripStore.getState().syncTripMessages(tripId);
+        }
       }
     });
 
@@ -306,16 +307,9 @@ export default function ChatView({
       window.addEventListener('offline', onWebOffline);
     }
 
-    // Low-frequency failsafe heartbeat (30 seconds instead of 4 seconds)
-    const netTimer = setInterval(async () => {
-      const online = await chatOutbox.isOnline();
-      setIsNetOnline(online);
-    }, 30000);
-
     return () => {
       unsub();
       appStateSub.remove();
-      clearInterval(netTimer);
       if (typeof window !== 'undefined' && window.removeEventListener) {
         window.removeEventListener('online', onWebOnline);
         window.removeEventListener('offline', onWebOffline);
@@ -421,6 +415,25 @@ export default function ChatView({
     type: 'image' | 'video' | 'document' | 'audio';
     name?: string;
   } | null>(null);
+
+  // Only probe network health while an upload/outbox item is pending or offline recovery is needed
+  const shouldMonitorConnectivity =
+    outboxQueue.length > 0 || Boolean(uploadingAttachment) || !isNetOnline;
+  useEffect(() => {
+    if (!shouldMonitorConnectivity) return;
+    let active = true;
+    chatOutbox.isOnline().then(online => {
+      if (active) setIsNetOnline(online);
+    });
+    const timer = setInterval(async () => {
+      const online = await chatOutbox.isOnline();
+      if (active) setIsNetOnline(online);
+    }, 30000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [shouldMonitorConnectivity]);
 
   // Animation for uploading banner pulse & progress bar
   const uploadPulseAnim = useRef(new Animated.Value(0.35)).current;
@@ -1064,16 +1077,10 @@ export default function ChatView({
         });
 
       const unsub = subscribeTripRealtime(tripId);
-      // Supabase Realtime delivers messages instantaneously via WebSocket.
-      // 30s heartbeat serves as a gentle fallback only for network reconnect resilience.
-      const heartbeat = setInterval(() => {
-        useTripStore.getState().syncTripMessages(tripId);
-      }, 30000);
 
       return () => {
         isMounted = false;
         clearTimeout(safetyTimer);
-        clearInterval(heartbeat);
         unsub();
         // Record final read timestamp upon leaving chat
         AppStorage.setItem(`@splityourtrip_last_read_${tripId}`, String(Date.now())).catch(() => {});
@@ -1126,7 +1133,7 @@ export default function ChatView({
     );
 
     // Retain only valid messages for this trip (filtering out deleted or invalid foreign expense references)
-    const validMessages = tripScopedMessages.filter(m => {
+    const filteredValidMessages = tripScopedMessages.filter(m => {
       const expId = m.expense_id || m.expense_data?.id;
       if (expId && (deletedExpenseIdsSet.has(expId) || !validTripExpenseIds.has(expId))) {
         return false;
@@ -1137,12 +1144,26 @@ export default function ChatView({
       return true;
     });
 
+    // Collapse duplicate dispute / dispute_resolved messages into a single updating card per expense
+    const { messages: validMessages, resolvedByExpenseId } = dedupeDisputeMessages(filteredValidMessages);
+
     const existingExpenseIds = new Set<string>();
 
     // Enrich existing messages with direct trip expense details
     const enrichedMessages = validMessages.map(m => {
       const expId = m.expense_id || m.expense_data?.id;
       if (expId) {
+        const legacyResolver = resolvedByExpenseId.get(expId);
+        if (getMessageDisputeKind(m) === 'dispute' && legacyResolver && m.expense_data && !m.expense_data.resolved_by) {
+          existingExpenseIds.add(expId);
+          return {
+            ...m,
+            expense_data: {
+              ...m.expense_data,
+              resolved_by: legacyResolver,
+            },
+          };
+        }
         existingExpenseIds.add(expId);
         const localExp = tripExpenses.find(e => e.id === expId);
         if (localExp) {
@@ -1199,6 +1220,7 @@ export default function ChatView({
                 null,
               attachment_name: localExp.attachment_name || existingData.attachment_name || null,
               attachment_type: localExp.attachment_type || existingData.attachment_type || null,
+              location: localExp.location !== undefined ? localExp.location : (existingData.location || null),
             },
           };
         }
@@ -3538,6 +3560,14 @@ export default function ChatView({
                       <Text style={[styles.expenseCardTitle, { color: colors.text }]}>
                         {exp.description}
                       </Text>
+                      {Boolean(exp.notes && exp.notes !== exp.description) && (
+                        <Text
+                          style={[styles.expenseCardSubtitle, { color: colors.textSecondary, marginBottom: 1 }]}
+                          numberOfLines={1}
+                        >
+                          {exp.notes}
+                        </Text>
+                      )}
                       <Text style={[styles.expenseCardSubtitle, { color: colors.textSecondary }]}>
                         Paid by {resolveExpensePayerName(exp)} • {splitLabel(exp.split_count)}
                       </Text>
@@ -3836,6 +3866,20 @@ export default function ChatView({
               ? Boolean(currentExp.is_paused || currentExp.status === 'paused' || currentExp.is_disputed)
               : true;
             const reporterName = expData.disputed_by || item.sender_name || 'Member';
+            let merchantResolver: string | null = null;
+            if (!isCurrentlyPaused && currentExp?.merchant_name && typeof currentExp.merchant_name === 'string' && currentExp.merchant_name.trim().startsWith('{')) {
+              try {
+                const parsedMerchant = JSON.parse(currentExp.merchant_name);
+                if (typeof parsedMerchant?.resolved_by === 'string' && parsedMerchant.resolved_by.trim()) {
+                  merchantResolver = parsedMerchant.resolved_by.trim();
+                }
+              } catch {}
+            }
+            const resolverName =
+              expData.resolved_by ||
+              dData?.resolved_by ||
+              merchantResolver ||
+              reporterName;
             const reasonText = expData.dispute_reason || dData?.text || 'Expense flagged for review';
             const expTitle = expData.description || currentExp?.description || 'Expense';
             const amountPaise = expData.amount || currentExp?.amount || 0;
@@ -3894,7 +3938,7 @@ export default function ChatView({
                           },
                         ]}
                       >
-                        {isCurrentlyPaused ? `Flagged by ${reporterName}` : `Resumed by ${reporterName}`}
+                        {isCurrentlyPaused ? `Flagged by ${reporterName}` : `Resumed by ${resolverName}`}
                       </Text>
                     </View>
                     <View

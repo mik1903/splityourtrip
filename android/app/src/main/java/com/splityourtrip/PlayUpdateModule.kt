@@ -56,6 +56,17 @@ class PlayUpdateModule(private val reactContext: ReactApplicationContext) :
         return "PlayUpdateModule"
     }
 
+    override fun invalidate() {
+        super.invalidate()
+        installStateListener?.let {
+            appUpdateManager.unregisterListener(it)
+            installStateListener = null
+        }
+        reactContext.removeActivityEventListener(activityEventListener)
+        pendingUpdatePromise?.reject("MODULE_INVALIDATED", "PlayUpdateModule was invalidated.")
+        pendingUpdatePromise = null
+    }
+
     private fun sendEvent(eventName: String, params: WritableMap?) {
         if (reactContext.hasActiveReactInstance()) {
             reactContext
@@ -119,16 +130,32 @@ class PlayUpdateModule(private val reactContext: ReactApplicationContext) :
         registerInstallListener()
 
         appUpdateManager.appUpdateInfo.addOnSuccessListener { info: AppUpdateInfo ->
-            val updateType = if (isImmediate) AppUpdateType.IMMEDIATE else AppUpdateType.FLEXIBLE
+            val availability = info.updateAvailability()
+            if (
+                availability != UpdateAvailability.UPDATE_AVAILABLE &&
+                availability != UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS
+            ) {
+                promise.reject("UPDATE_NOT_AVAILABLE", "No Google Play update is currently available.")
+                return@addOnSuccessListener
+            }
+
+            val updateType = if (
+                availability == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS || isImmediate
+            ) {
+                AppUpdateType.IMMEDIATE
+            } else {
+                AppUpdateType.FLEXIBLE
+            }
             if (!info.isUpdateTypeAllowed(updateType)) {
                 promise.reject(
                     "UPDATE_TYPE_NOT_ALLOWED",
-                    "Update type " + (if (isImmediate) "IMMEDIATE" else "FLEXIBLE") + " is not allowed."
+                    "Update type " + (if (updateType == AppUpdateType.IMMEDIATE) "IMMEDIATE" else "FLEXIBLE") + " is not allowed."
                 )
                 return@addOnSuccessListener
             }
 
             try {
+                pendingUpdatePromise?.reject("UPDATE_SUPERSEDED", "A new in-app update request started.")
                 pendingUpdatePromise = promise
                 val options = AppUpdateOptions.newBuilder(updateType).build()
                 val started = appUpdateManager.startUpdateFlowForResult(

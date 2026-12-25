@@ -35,6 +35,7 @@ import {
   RequestKindFilter,
 } from './inbox';
 import type { useInboxData } from './useInbox';
+import { useRequestStore } from './useRequestStore';
 
 const BUCKET_LABELS: Record<Bucket, string> = {
   todo: 'To do',
@@ -126,7 +127,7 @@ export default function RequestList({
   inbox,
   open,
 }: {
-  inbox: ReturnType<typeof useInboxData>;
+  inbox?: ReturnType<typeof useInboxData>;
   open: (url: ReturnType<typeof destination>) => void;
 }) {
   const insets = useSafeAreaInsets();
@@ -135,6 +136,16 @@ export default function RequestList({
   const { user, profile } = useAuthStore();
   const { trips, members, expenses, messages, tripDetailsRevision } = useTripStore();
   const { contacts } = useContactsStore();
+  const storeItems = useRequestStore(s => s.items);
+  const storeLoading = useRequestStore(s => s.isLoading);
+  const storeRefreshing = useRequestStore(s => s.isRefreshing);
+  const storeSyncing = useRequestStore(s => s.isSyncing);
+  const storeHydrated = useRequestStore(s => s.isHydrated);
+  const storeError = useRequestStore(s => s.error);
+  const storeActingId = useRequestStore(s => s.actingId);
+  const storeLastSyncedAt = useRequestStore(s => s.lastSyncedAt);
+  const storeFetchRequests = useRequestStore(s => s.fetchRequests);
+  const storePerformAction = useRequestStore(s => s.performAction);
 
   const [tab, setTab] = useState<Bucket>('todo');
   const [kindFilter, setKindFilter] = useState<RequestKindFilter>('all');
@@ -145,17 +156,23 @@ export default function RequestList({
     Record<string, { members?: TripMember[]; expensesCount?: number; messages?: TripMessage[] }>
   >({});
 
-  const {
-    items,
-    loading,
-    refreshing,
-    syncing,
-    hydrated,
-    error,
-    actingId,
-    lastSyncedAt,
-    run,
-  } = inbox;
+  const items = inbox ? inbox.items : storeItems;
+  const loading = inbox ? inbox.loading : storeLoading;
+  const refreshing = inbox ? inbox.refreshing : storeRefreshing;
+  const syncing = inbox ? inbox.syncing : storeSyncing;
+  const hydrated = inbox ? inbox.hydrated : storeHydrated;
+  const error = inbox ? inbox.error : storeError;
+  const actingId = inbox ? inbox.actingId : storeActingId;
+  const lastSyncedAt = inbox ? inbox.lastSyncedAt : storeLastSyncedAt;
+  const run = useCallback(
+    (action: Action = 'list', item?: RequestItem) => {
+      if (inbox) return inbox.run(action, item);
+      if (action === 'list') return storeFetchRequests(user?.id, true);
+      if (!item) return Promise.resolve(false);
+      return storePerformAction(action, item);
+    },
+    [inbox, storeFetchRequests, storePerformAction, user?.id]
+  );
 
   useEffect(() => {
     if (profile?.currency) {

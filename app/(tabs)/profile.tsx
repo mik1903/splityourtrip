@@ -55,7 +55,7 @@ export default function ProfileScreen() {
   const handleRefresh = async () => {
     setIsRefreshing(true);
     try {
-      await fetchProfile();
+      await fetchProfile(undefined, true);
     } finally {
       setIsRefreshing(false);
     }

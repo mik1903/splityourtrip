@@ -1,33 +1,49 @@
 import React, { useCallback, useEffect, useRef } from 'react';
+import { InteractionManager } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import RequestList from '../../src/features/requests/RequestList';
-import { useInbox } from '../../src/features/requests/useInbox';
-import { useTripStore } from '../../src/features/trips/useTripStore';
+import { useAuthStore } from '../../src/features/auth/useAuthStore';
+import { useRequestStore } from '../../src/features/requests/useRequestStore';
 
 export default function Requests() {
-  const inbox = useInbox();
   const router = useRouter();
-  const tripDetailsRevision = useTripStore(s => s.tripDetailsRevision);
-  const lastSeenRevision = useRef(tripDetailsRevision);
+  const userId = useAuthStore(s => s.user?.id);
+  const initRequests = useRequestStore(s => s.initRequests);
+  const fetchRequests = useRequestStore(s => s.fetchRequests);
+  const invalidateRequests = useRequestStore(s => s.invalidateRequests);
+  const subscribeRequestsRealtime = useRequestStore(s => s.subscribeRequestsRealtime);
+  const lastFetchRef = useRef<number>(0);
 
+  // Instant local hydration on mount / account change (mirrors Expense tab)
   useEffect(() => {
-    if (tripDetailsRevision !== lastSeenRevision.current) {
-      lastSeenRevision.current = tripDetailsRevision;
-      inbox.invalidate();
-    }
-  }, [tripDetailsRevision, inbox.invalidate]);
+    void initRequests(userId);
+  }, [userId, initRequests]);
 
+  // Focus sync + realtime subscription without polling intervals (mirrors Expense tab)
   useFocusEffect(
     useCallback(() => {
-      void inbox.refreshIfStale(8000);
-    }, [inbox.refreshIfStale])
+      const unsubscribe = subscribeRequestsRealtime(userId);
+      let task: { cancel: () => void } | null = null;
+
+      if (Date.now() - lastFetchRef.current > 4000) {
+        lastFetchRef.current = Date.now();
+        task = InteractionManager.runAfterInteractions(() => {
+          void fetchRequests(userId);
+        });
+      }
+
+      return () => {
+        task?.cancel();
+        unsubscribe();
+      };
+    }, [userId, fetchRequests, subscribeRequestsRealtime])
   );
 
   return (
     <RequestList
-      inbox={inbox}
       open={url => {
-        inbox.invalidate();
+        lastFetchRef.current = 0;
+        invalidateRequests(userId);
         router.push(url);
       }}
     />

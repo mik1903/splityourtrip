@@ -142,7 +142,7 @@ export default function BillScannerModal({
 
       let desc = '';
       if (parsed.receiverName) {
-        desc = parsed.app !== 'unknown' ? `Payment to ${parsed.receiverName}` : parsed.receiverName;
+        desc = `Paid to ${parsed.receiverName}`;
       } else if (parsed.billNumber) {
         desc = `Bill #${parsed.billNumber}`;
       } else if (parsed.app !== 'unknown') {
@@ -306,7 +306,7 @@ export default function BillScannerModal({
 
         const result: ScannedBillResult = {
           amount: am,
-          description: pn ? `Payment to ${pn}` : 'UPI QR Payment',
+          description: pn ? `Paid to ${pn}` : 'UPI QR Payment',
           category: 'General',
           paymentMode: 'upi',
           upiTxnId: pa,

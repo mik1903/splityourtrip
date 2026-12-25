@@ -1228,6 +1228,14 @@ export default function TripInfoScreen() {
                     Paid by <Text style={{ fontWeight: '700', color: colors.text }}>{item.payerName}</Text>{' '}
                     • {(item.payment_mode || item.currency || 'INR').toUpperCase()}
                   </Text>
+                  {Boolean(item.location) && (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3, marginTop: 2 }}>
+                      <Ionicons name="location-outline" size={11} color={colors.primary} />
+                      <Text style={{ fontSize: 11, color: colors.textSecondary, flexShrink: 1 }} numberOfLines={1}>
+                        {item.location}
+                      </Text>
+                    </View>
+                  )}
                 </View>
 
                 <View style={styles.expAmountCol}>

@@ -1,25 +1,26 @@
 import { create } from 'zustand';
 import {
   checkForAppUpdates,
+  checkGooglePlayPendingUpdate,
   AppUpdateInfo,
   openGooglePlayStore,
   openAppleAppStore,
   openDirectApkDownload,
   promptPlatformUpdate,
   subscribeToPlayUpdateDownloaded,
-  CURRENT_APP_VERSION,
-  CURRENT_BUILD_NUMBER,
 } from '../../services/appUpdateService';
 import { AppStorage } from '../../lib/storage';
 
 interface UpdateState {
   isChecking: boolean;
   isUpdateAvailable: boolean;
+  isUpdateDownloaded: boolean;
   updateInfo: AppUpdateInfo | null;
   lastCheckedTimestamp: number | null;
 
   // Actions
   checkUpdates: (force?: boolean, autoPrompt?: boolean) => Promise<AppUpdateInfo | null>;
+  checkPendingPlayUpdate: () => Promise<void>;
   promptUpdate: (force?: boolean) => Promise<void>;
   dismissUpdate: () => void;
   openPlayStore: () => Promise<void>;
@@ -31,16 +32,31 @@ interface UpdateState {
 const STORAGE_KEY_LAST_DISMISSED_VERSION = '@splityourtrip_update_dismissed_version';
 const CHECK_COOLDOWN_MS = 1000 * 60 * 60 * 12; // 12 hours cooldown for auto-prompt unless forced
 
+function getUpdateDismissKey(info: AppUpdateInfo): string {
+  if (info.source === 'google_play' && info.latestBuildNumber) {
+    return `play:${info.latestBuildNumber}`;
+  }
+  return info.latestVersion || String(info.latestBuildNumber || '');
+}
+
 export const useUpdateStore = create<UpdateState>((set, get) => ({
   isChecking: false,
   isUpdateAvailable: false,
+  isUpdateDownloaded: false,
   updateInfo: null,
   lastCheckedTimestamp: null,
 
   initUpdateListener: () => {
     return subscribeToPlayUpdateDownloaded(() => {
+      set({ isUpdateDownloaded: true, isUpdateAvailable: false });
       console.log('[useUpdateStore] Play Store update downloaded successfully');
     });
+  },
+
+  checkPendingPlayUpdate: async () => {
+    try {
+      await checkGooglePlayPendingUpdate();
+    } catch {}
   },
 
   checkUpdates: async (force = false, autoPrompt = true) => {
@@ -57,19 +73,23 @@ export const useUpdateStore = create<UpdateState>((set, get) => ({
     set({ isChecking: true });
     try {
       const info = await checkForAppUpdates();
+      const dismissKey = getUpdateDismissKey(info);
       const dismissedVer = await AppStorage.getItem(STORAGE_KEY_LAST_DISMISSED_VERSION);
-      const isDismissed = Boolean(dismissedVer && dismissedVer === info.latestVersion && !force);
+      const isDismissed = Boolean(dismissedVer && dismissKey && dismissedVer === dismissKey && !force);
 
       set({
         isChecking: false,
         isUpdateAvailable: info.isUpdateAvailable,
+        isUpdateDownloaded: Boolean(info.isUpdateDownloaded),
         updateInfo: info,
         lastCheckedTimestamp: now,
       });
 
-      if (info.isUpdateAvailable && autoPrompt && !isDismissed) {
+      if (info.isUpdateDownloaded && autoPrompt) {
+        promptPlatformUpdate(info).catch(() => {});
+      } else if (info.isUpdateAvailable && autoPrompt && !isDismissed) {
         // Automatically prompt via platform-specific native interface:
-        // Android -> Google Play Native In-App Update (Core API bottom sheet)
+        // Android -> Official Google Play In-App Update bottom sheet
         // iOS     -> Native System Alert Dialog (Apple 2-button system alert)
         promptPlatformUpdate(info, () => {
           get().dismissUpdate();
@@ -90,7 +110,7 @@ export const useUpdateStore = create<UpdateState>((set, get) => ({
     if (!info || force) {
       info = await checkUpdates(force, false);
     }
-    if (info?.isUpdateAvailable) {
+    if (info?.isUpdateAvailable || info?.isUpdateDownloaded) {
       await promptPlatformUpdate(info, () => {
         get().dismissUpdate();
       });
@@ -99,8 +119,11 @@ export const useUpdateStore = create<UpdateState>((set, get) => ({
 
   dismissUpdate: () => {
     const { updateInfo } = get();
-    if (updateInfo?.latestVersion) {
-      AppStorage.setItem(STORAGE_KEY_LAST_DISMISSED_VERSION, updateInfo.latestVersion).catch(() => {});
+    if (updateInfo) {
+      const dismissKey = getUpdateDismissKey(updateInfo);
+      if (dismissKey) {
+        AppStorage.setItem(STORAGE_KEY_LAST_DISMISSED_VERSION, dismissKey).catch(() => {});
+      }
     }
   },
 

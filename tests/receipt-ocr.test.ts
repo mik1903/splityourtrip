@@ -144,3 +144,33 @@ describe('Optimized receiptOcr pipeline', () => {
     expect(mockInvoke).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('UPI Paid To receiver extraction', () => {
+  test('prioritizes Paid to and line-start To: over mid-sentence "to" phrases', () => {
+    const { parseUpiReceipt } = require('../src/services/upiParser');
+
+    expect(
+      parseUpiReceipt('Tap to view receipt\nPaid to\nGOA BEACH TAXI\n₹ 780.00').receiverName
+    ).toBe('Goa Beach Taxi');
+
+    expect(
+      parseUpiReceipt('Up to ₹50 cashback\nPaid to Chai Point\n₹150').receiverName
+    ).toBe('Chai Point');
+
+    expect(
+      parseUpiReceipt('PhonePe\nTransaction Successful\nPaid to\nR\nRAMESH KUMAR\n₹250').receiverName
+    ).toBe('Ramesh Kumar');
+
+    expect(
+      parseUpiReceipt('Paid to +91 98765 43210\nBanking name: SURESH PATEL\n₹400').receiverName
+    ).toBe('Suresh Patel');
+
+    expect(
+      parseUpiReceipt('Paytm\nPaid Successfully\nTo\nDILIP DABELI\n₹55\nBack to home').receiverName
+    ).toBe('Dilip Dabeli');
+
+    expect(
+      parseUpiReceipt('How to pay\nLink to bank\n₹200').receiverName
+    ).toBeUndefined();
+  });
+});

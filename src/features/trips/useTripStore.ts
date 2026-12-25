@@ -16,6 +16,10 @@ import {
 } from '../../types/database';
 export type { Trip, TripMember, Expense, ExpenseSplit } from '../../types/database';
 import { expenseCardSplit, reconcileShares, splitEqual, splitExact } from '../../services/split';
+import {
+  findLatestDisputeMessageIndex,
+  getMessageDisputeKind,
+} from '../../services/disputeMessage';
 import { formatCurrencyAmount } from '../../services/currency';
 import { getContactNameByPhone, getEffectiveContactName, normalizeNameForMatch } from '../contacts/useContactsStore';
 
@@ -73,6 +77,7 @@ export const syncTripMessagesTimestamps: Record<string, number> = {};
 export const syncTripMessagesInFlight: Record<string, Promise<void> | undefined> = {};
 export const fetchTripsTimestamps: Record<string, number> = {};
 const detailRefreshes = new Map<string, Promise<boolean>>();
+const prefetchTimestamps = new Map<string, number>();
 export const fetchTripsInFlight: Record<string, Promise<void> | undefined> = {};
 export const markSeenTimestamps: Record<string, number> = {};
 
@@ -253,7 +258,7 @@ interface TripStoreState {
   updateTrip: (tripId: string, updates: Partial<Trip>) => Promise<Trip | null>;
   deleteTrip: (tripId: string) => Promise<boolean>;
   loadTripDetails: (tripId: string, forceRefresh?: boolean) => Promise<void>;
-  prefetchAllTripDetails: (tripIds: string[]) => Promise<boolean>;
+  prefetchAllTripDetails: (tripIds: string[], forceRefresh?: boolean) => Promise<boolean>;
   addGuestMember: (tripId: string, displayName: string, phoneNumber?: string | null) => Promise<TripMember | null>;
   addMember: (data: {
     tripId: string;
@@ -284,6 +289,8 @@ interface TripStoreState {
     paidByMemberId: string;
     amountPaise: number;
     description: string;
+    notes?: string | null;
+    paidTo?: string | null;
     category?: string;
     paymentMode: PaymentMode;
     splitType: SplitType;
@@ -304,6 +311,8 @@ interface TripStoreState {
     expenseId: string;
     amountPaise: number;
     description: string;
+    notes?: string | null;
+    paidTo?: string | null;
     category?: string;
     paidByMemberId?: string;
     paymentMode?: PaymentMode;
@@ -599,7 +608,9 @@ async function uploadNewExpense(exp: Expense, members: TripMember[], uid: string
   });
   const merchant = JSON.stringify({
     create_token: exp.createToken, payer_name: exp.payerName, payer_id: exp.paid_by,
-    split_type: exp.split_type, splits, ...disputeFields(exp, {}),
+    split_type: exp.split_type, splits,
+    notes: exp.notes || null, paid_to: exp.paid_to || null,
+    ...disputeFields(exp, {}),
   });
   // Inserts never overwrite a different device's edit. Stable share IDs make
   // a retry after a lost response safe.
@@ -759,6 +770,8 @@ export function normalizeExpensesForTrip(
     return {
       ...exp,
       ...dispute,
+      notes: (metadata as any).notes ?? exp.notes ?? null,
+      paid_to: (metadata as any).paid_to ?? exp.paid_to ?? null,
       allocationIssue: undefined,
       paid_by: payerMember.id,
       payerName: payerMember.display_name || exp.payerName || 'Member',
@@ -853,6 +866,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     for(const key of Object.keys(tripDetailsFetchTimestamps))delete tripDetailsFetchTimestamps[key];
     for(const key of Object.keys(tripDetailsInFlightPromises))delete tripDetailsInFlightPromises[key];
     detailRefreshes.clear();
+    prefetchTimestamps.clear();
     activeStoreUserId = null;
     set({
       trips: [],
@@ -2005,6 +2019,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
           ...exp,
           ...disputeFields(exp, metadata, localExp),
           ...reconcileCloudShares(localExp, expSplits, metaSplits, (metadata as any).create_token),
+          notes: (metadata as any).notes ?? localExp?.notes ?? exp.notes ?? null,
+          paid_to: (metadata as any).paid_to ?? localExp?.paid_to ?? exp.paid_to ?? null,
           createToken: localExp?.createToken,
           attachment_url: resolvedAttachmentUrl,
           screenshot_path: resolvedScreenshotPath,
@@ -2034,7 +2050,12 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         }
       });
 
-      const finalExpenses = normalizeExpensesForTrip(Array.from(expMap.values()), finalMembers);
+      const finalExpenses = normalizeExpensesForTrip(Array.from(expMap.values()), finalMembers)
+        .sort((a, b) => {
+          const ta = Date.parse(a.created_at || a.date || '') || 0;
+          const tb = Date.parse(b.created_at || b.date || '') || 0;
+          return tb - ta;
+        });
       const validExpenseIdSet = new Set(finalExpenses.map(e => e.id));
 
       // 9. Calculate balances using all merged & normalized splits
@@ -2211,7 +2232,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
   return fetchPromise;
 },
 
-  prefetchAllTripDetails: async (tripIds: string[]) => {
+  prefetchAllTripDetails: async (tripIds: string[], forceRefresh = false) => {
     if (!tripIds.length) return true;
     const ids = Array.from(new Set(tripIds)).sort();
     // PostgreSQL also accepts UUIDs outside the v1–v5 range (including imported IDs).
@@ -2219,6 +2240,12 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     if (!isSupabaseConfigured || !validIds.length) return false;
     const viewerSession=tripSession;
     const key = validIds.join(',');
+    if (!forceRefresh) {
+      const lastPrefetched = prefetchTimestamps.get(key) || 0;
+      if (Date.now() - lastPrefetched < 10000) {
+        return validIds.length === ids.length;
+      }
+    }
     const existing = detailRefreshes.get(key);
     if (existing) return (await existing) && validIds.length === ids.length;
 
@@ -2321,6 +2348,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
             ...exp,
             ...disputeFields(exp, metadata, localExp),
             ...reconcileCloudShares(localExp, splits, metaSplits, (metadata as any).create_token),
+            notes: (metadata as any).notes ?? localExp?.notes ?? exp.notes ?? null,
+            paid_to: (metadata as any).paid_to ?? localExp?.paid_to ?? exp.paid_to ?? null,
             createToken: localExp?.createToken,
             attachment_url: resolvedAttachmentUrl,
             screenshot_path: resolvedScreenshotPath,
@@ -2363,6 +2392,9 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         );
       }
 
+      if(viewerSession===tripSession){
+        prefetchTimestamps.set(key, Date.now());
+      }
       set(state => ({
         tripDetailsRevision: (state.tripDetailsRevision || 0) + 1,
         expenses: state.expenses.filter(
@@ -3048,6 +3080,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       created_by: creatorId,
       amount: amountPaise,
       description: description.trim(),
+      notes: data.notes ? data.notes.trim() : null,
+      paid_to: data.paidTo ? data.paidTo.trim() : null,
       category: category || 'General',
       payment_mode: paymentMode,
       split_type: splitType,
@@ -3188,6 +3222,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
           expense_data: {
             id: newExpenseId,
             description: description.trim(),
+            notes: localExpense.notes || null,
+            paid_to: localExpense.paid_to || null,
             amount: amountPaise,
             currency: trip?.currency || 'INR',
             paid_by_name: payerName,
@@ -3346,12 +3382,23 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     const payerName = payerMember?.display_name || existingExpense.payerName || 'Member';
     const payerProfileId = payerMember?.profile_id || userId;
 
+    const resolvedNotes =
+      data.notes !== undefined
+        ? (data.notes ? data.notes.trim() : null)
+        : (existingExpense.notes ?? null);
+    const resolvedPaidTo =
+      data.paidTo !== undefined
+        ? (data.paidTo ? data.paidTo.trim() : null)
+        : (existingExpense.paid_to ?? null);
+
     // Build updated structured merchant_name to keep payer_id and splits perfectly in sync
     const structuredMerchantJson = JSON.stringify({
       ...disputeFields(existingExpense, {}),
       payer_name: payerName,
       payer_id: resolvedPayerId,
       split_type: splitType,
+      notes: resolvedNotes,
+      paid_to: resolvedPaidTo,
       splits: computedSplits.map(s => {
         const participant = allCandidateMembers.find(m => m.id === s.memberId);
         return {
@@ -3392,6 +3439,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       created_by: creatorId,
       amount: amountPaise,
       description: description.trim(),
+      notes: resolvedNotes,
+      paid_to: resolvedPaidTo,
       category,
       paid_by: resolvedPayerId,
       payment_mode: paymentMode,
@@ -3522,9 +3571,10 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       const currentMessages = get().messages;
       const existingMsgIndex = currentMessages.findIndex(
         m =>
-          m.expense_id === expenseId ||
-          m.expense_data?.id === expenseId ||
-          (m.message && (m.message.includes(`"expense_id":"${expenseId}"`) || m.message.includes(`"id":"${expenseId}"`)))
+          !getMessageDisputeKind(m) &&
+          (m.expense_id === expenseId ||
+            m.expense_data?.id === expenseId ||
+            (m.message && (m.message.includes(`"expense_id":"${expenseId}"`) || m.message.includes(`"id":"${expenseId}"`))))
       );
 
       const formattedAmount = formatCurrencyAmount(amountPaise, trip?.currency || 'INR');
@@ -3535,6 +3585,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         trip_id: tripId,
         trip_name: trip?.name || 'Trip',
         description: description.trim(),
+        notes: resolvedNotes,
+        paid_to: resolvedPaidTo,
         amount: amountPaise,
         currency: trip?.currency || 'INR',
         paid_by_name: payerName,
@@ -3880,6 +3932,9 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         paidByMemberId,
         amountPaise: existingExpense.amount,
         description: existingExpense.description,
+        notes: existingExpense.notes,
+        paidTo: existingExpense.paid_to,
+        upiTxnId: existingExpense.upi_txn_id || undefined,
         category: existingExpense.category || 'General',
         paymentMode: existingExpense.payment_mode || 'upi',
         splitType: 'equal',
@@ -4002,6 +4057,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         merchantObj.disputed_by_name = reporterName;
         merchantObj.disputed_at = nowIso;
         merchantObj.disputed_amount_paise = disputedAmountPaise ?? null;
+        merchantObj.resolved_by = null;
+        merchantObj.resolved_at = null;
         if (effectiveDisputedDate) merchantObj.disputed_date = effectiveDisputedDate;
 
         const updateData: any = {
@@ -4035,38 +4092,88 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       }
     }
 
-    // 4. Send dispute / pause message in chat
+    // 4. Update existing dispute message in place (or create one if none exists yet)
     const formattedTotal = formatCurrencyAmount(exp.amount, trip?.currency || 'INR');
     const disputedAmtStr = disputedAmountPaise
       ? ` (Disputed: ${formatCurrencyAmount(disputedAmountPaise, trip?.currency || 'INR')})`
       : ` (${formattedTotal})`;
     const disputeText = `⏸️ Payment Paused: ${reporterName} disagreed on "${exp.description || 'Expense'}"${disputedAmtStr} - Reason: "${reason.trim()}"`;
 
+    const updatedDisputeData = {
+      id: expenseId,
+      trip_id: tripId,
+      description: exp.description || 'Expense',
+      notes: exp.notes || null,
+      paid_to: exp.paid_to || null,
+      amount: exp.amount || 0,
+      currency: trip?.currency || 'INR',
+      paid_by_name: exp.payerName || 'Member',
+      paid_by_id: exp.paid_by || '',
+      split_count: expenseCardSplit(exp).split_count,
+      is_paused: true,
+      is_disputed: true,
+      status: 'paused' as const,
+      dispute_reason: reason.trim(),
+      disputed_by: reporterName,
+      disputed_by_id: reporterId,
+      disputed_at: nowIso,
+      disputed_amount_paise: disputedAmountPaise,
+      disputed_date: effectiveDisputedDate,
+      resolved_by: null,
+      resolved_at: null,
+    };
+
     const disputePayload = JSON.stringify({
       type: 'dispute',
       text: disputeText,
       expense_id: expenseId,
-      expense_data: {
-        id: expenseId,
-        description: exp.description || 'Expense',
-        amount: exp.amount || 0,
-        currency: trip?.currency || 'INR',
-        paid_by_name: exp.payerName || 'Member',
-        paid_by_id: exp.paid_by || '',
-        split_count: expenseCardSplit(exp).split_count,
-        is_paused: true,
-        is_disputed: true,
-        status: 'paused',
-        dispute_reason: reason.trim(),
-        disputed_by: reporterName,
-        disputed_by_id: reporterId,
-        disputed_at: nowIso,
-        disputed_amount_paise: disputedAmountPaise,
-        disputed_date: effectiveDisputedDate,
-      },
+      resolved_by: null,
+      resolved_at: null,
+      expense_data: updatedDisputeData,
     });
 
-    await get().sendMessage(tripId, reporterId, reporterName, disputePayload);
+    const currentMessagesForDispute = get().messages;
+    const existingDisputeIdx = findLatestDisputeMessageIndex(currentMessagesForDispute, tripId, expenseId);
+
+    if (existingDisputeIdx >= 0) {
+      const existingMsg = currentMessagesForDispute[existingDisputeIdx];
+      const updatedMsg: TripMessage = {
+        ...existingMsg,
+        type: 'dispute',
+        message: disputePayload,
+        content: disputePayload,
+        expense_id: expenseId,
+        expense_data: updatedDisputeData,
+      };
+      const newMessages = [...currentMessagesForDispute];
+      newMessages[existingDisputeIdx] = updatedMsg;
+      set({ messages: newMessages });
+
+      try {
+        const raw = await AppStorage.getItem(`@splityourtrip_local_details_${tripId}`);
+        if (raw) {
+          const details = JSON.parse(raw);
+          const storedMsgs: TripMessage[] = Array.isArray(details.messages) ? details.messages : [];
+          const storedIdx = findLatestDisputeMessageIndex(storedMsgs, tripId, expenseId);
+          if (storedIdx >= 0) {
+            storedMsgs[storedIdx] = { ...storedMsgs[storedIdx], ...updatedMsg };
+            details.messages = storedMsgs;
+          } else {
+            details.messages = newMessages.filter(m => m.trip_id === tripId);
+          }
+          await AppStorage.setItem(`@splityourtrip_local_details_${tripId}`, JSON.stringify(details));
+        }
+      } catch {}
+
+      if (isSupabaseConfigured && isValidUUID(existingMsg.id)) {
+        try {
+          await supabase.from('trip_messages').update({ message: disputePayload }).eq('id', existingMsg.id);
+          await supabase.from('messages').update({ content: disputePayload }).eq('id', existingMsg.id);
+        } catch {}
+      }
+    } else {
+      await get().sendMessage(tripId, reporterId, reporterName, disputePayload);
+    }
 
     // 5. Update friend balances if needed
     try {
@@ -4168,6 +4275,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         merchantObj.disputed_at = null;
         merchantObj.disputed_amount_paise = null;
         merchantObj.disputed_date = null;
+        merchantObj.resolved_by = resolverName;
+        merchantObj.resolved_at = nowIso;
 
         const updateData: any = {
           is_paused: false,
@@ -4198,32 +4307,124 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       }
     }
 
-    // 4. Send resume message in chat
+    // 4. Update the existing dispute message in place with resolved status (never spawn a duplicate card)
     const formattedAmount = formatCurrencyAmount(exp.amount, trip?.currency || 'INR');
     const resolveText = `▶️ Dispute Resolved: "${exp.description || 'Expense'}" (${formattedAmount}) was resumed by ${resolverName} and added back to active balances.`;
 
-    const resolvePayload = JSON.stringify({
-      type: 'dispute_resolved',
-      text: resolveText,
-      expense_id: expenseId,
-      resolved_by: resolverName,
-      expense_data: {
+    const currentMessagesForResolve = get().messages;
+    const existingDisputeIdx = findLatestDisputeMessageIndex(currentMessagesForResolve, tripId, expenseId);
+
+    if (existingDisputeIdx >= 0) {
+      const existingMsg = currentMessagesForResolve[existingDisputeIdx];
+      let prevPayload: any = {};
+      for (const raw of [existingMsg.content, existingMsg.message]) {
+        if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+          try { prevPayload = JSON.parse(raw); break; } catch {}
+        }
+      }
+      const prevExpData: any = existingMsg.expense_data || prevPayload?.expense_data || {};
+
+      const updatedResolvedData = {
+        ...prevExpData,
         id: expenseId,
-        description: exp.description || 'Expense',
-        amount: exp.amount || 0,
-        currency: trip?.currency || 'INR',
-        status: 'active',
+        trip_id: tripId,
+        description: exp.description || prevExpData.description || 'Expense',
+        notes: exp.notes ?? prevExpData.notes ?? null,
+        paid_to: exp.paid_to ?? prevExpData.paid_to ?? null,
+        amount: exp.amount || prevExpData.amount || 0,
+        currency: trip?.currency || prevExpData.currency || 'INR',
+        paid_by_name: exp.payerName || prevExpData.paid_by_name || 'Member',
+        paid_by_id: exp.paid_by || prevExpData.paid_by_id || '',
+        split_count: expenseCardSplit(exp).split_count || prevExpData.split_count || 0,
+        status: 'active' as const,
         is_paused: false,
         is_disputed: false,
-      },
-    });
+        dispute_reason: prevExpData.dispute_reason ?? exp.dispute_reason ?? null,
+        disputed_by: prevExpData.disputed_by ?? exp.disputed_by_name ?? null,
+        disputed_by_id: prevExpData.disputed_by_id ?? exp.disputed_by ?? null,
+        disputed_at: prevExpData.disputed_at ?? exp.disputed_at ?? null,
+        disputed_amount_paise: prevExpData.disputed_amount_paise ?? exp.disputed_amount_paise ?? null,
+        disputed_date: prevExpData.disputed_date ?? exp.disputed_date ?? null,
+        resolved_by: resolverName,
+        resolved_at: nowIso,
+      };
 
-    const { useAuthStore } = require('../auth/useAuthStore');
-    const currentUserId = useAuthStore.getState().user?.id || 'system';
-    await get().sendMessage(tripId, currentUserId, resolverName, resolvePayload);
+      const updatedDisputePayload = JSON.stringify({
+        type: 'dispute',
+        text: resolveText,
+        expense_id: expenseId,
+        resolved_by: resolverName,
+        resolved_at: nowIso,
+        expense_data: updatedResolvedData,
+      });
+
+      const updatedMsg: TripMessage = {
+        ...existingMsg,
+        type: 'dispute',
+        message: updatedDisputePayload,
+        content: updatedDisputePayload,
+        expense_id: expenseId,
+        expense_data: updatedResolvedData,
+      };
+
+      const newMessages = [...currentMessagesForResolve];
+      newMessages[existingDisputeIdx] = updatedMsg;
+      set({ messages: newMessages });
+
+      try {
+        const raw = await AppStorage.getItem(`@splityourtrip_local_details_${tripId}`);
+        if (raw) {
+          const details = JSON.parse(raw);
+          const storedMsgs: TripMessage[] = Array.isArray(details.messages) ? details.messages : [];
+          const storedIdx = findLatestDisputeMessageIndex(storedMsgs, tripId, expenseId);
+          if (storedIdx >= 0) {
+            storedMsgs[storedIdx] = { ...storedMsgs[storedIdx], ...updatedMsg };
+            details.messages = storedMsgs;
+          } else {
+            details.messages = newMessages.filter(m => m.trip_id === tripId);
+          }
+          await AppStorage.setItem(`@splityourtrip_local_details_${tripId}`, JSON.stringify(details));
+        }
+      } catch {}
+
+      if (isSupabaseConfigured && isValidUUID(existingMsg.id)) {
+        try {
+          await supabase.from('trip_messages').update({ message: updatedDisputePayload }).eq('id', existingMsg.id);
+          await supabase.from('messages').update({ content: updatedDisputePayload }).eq('id', existingMsg.id);
+        } catch {}
+      }
+    } else {
+      // Fallback only when no original dispute message exists locally
+      const resolvePayload = JSON.stringify({
+        type: 'dispute_resolved',
+        text: resolveText,
+        expense_id: expenseId,
+        resolved_by: resolverName,
+        resolved_at: nowIso,
+        expense_data: {
+          id: expenseId,
+          trip_id: tripId,
+          description: exp.description || 'Expense',
+          notes: exp.notes || null,
+          paid_to: exp.paid_to || null,
+          amount: exp.amount || 0,
+          currency: trip?.currency || 'INR',
+          status: 'active',
+          is_paused: false,
+          is_disputed: false,
+          resolved_by: resolverName,
+          resolved_at: nowIso,
+        },
+      });
+
+      const { useAuthStore } = require('../auth/useAuthStore');
+      const currentUserId = useAuthStore.getState().user?.id || 'system';
+      await get().sendMessage(tripId, currentUserId, resolverName, resolvePayload);
+    }
 
     // 5. Update friend balances if needed
     try {
+      const { useAuthStore } = require('../auth/useAuthStore');
       const { useContactsStore } = require('../contacts/useContactsStore');
       const activeId = useAuthStore.getState().user?.id;
       useContactsStore.getState().computeFriendBalances(get().trips, activeId).catch(() => {});
@@ -5441,6 +5642,7 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       });
     };
 
+    let hasSubscribedOnce = false;
     const channel = supabase
       .channel(`realtime:trip:${cleanTripId}`)
       .on(
@@ -5517,7 +5719,14 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
           }
         }
       )
-      .subscribe();
+      .subscribe(status => {
+        if (status === 'SUBSCRIBED') {
+          if (hasSubscribedOnce) {
+            void get().syncTripMessages(tripId, true);
+          }
+          hasSubscribedOnce = true;
+        }
+      });
 
     return () => {
       if (tripReloadTimer) {

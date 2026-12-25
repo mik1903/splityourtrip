@@ -378,7 +378,7 @@ export default function ExpenseDirectory({
             })
             .map(t => t.id);
           if (groupIds.length > 0) {
-            await prefetchAllTripDetails(groupIds);
+            await prefetchAllTripDetails(groupIds, true);
           }
           await loadSnapshot();
         } finally {

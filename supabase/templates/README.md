@@ -15,7 +15,7 @@ These HTML templates are formatted with brand styling and configured to supply t
 ### Settings to apply:
 - **Subject**: 
   ```text
-  Reset your Split Your Trip password - {{ .Token }}
+  Reset your Split Your Trip password
   ```
 - **Body**: 
   Copy and paste the complete content of:
@@ -32,7 +32,7 @@ These HTML templates are formatted with brand styling and configured to supply t
 ### Settings to apply:
 - **Subject**: 
   ```text
-  Confirm your Split Your Trip account - {{ .Token }}
+  Confirm your Split Your Trip account
   ```
 - **Body**: 
   Copy and paste the complete content of:
@@ -41,7 +41,24 @@ These HTML templates are formatted with brand styling and configured to supply t
 
 ---
 
-## 3. Important Supabase Auth Configuration
+## 3. Magic Link (Email Code Sign-In) Template
+
+### Where to configure in Supabase Dashboard:
+1. In the same **Email Templates** section, select the **Magic Link** tab.
+
+### Settings to apply:
+- **Subject**: 
+  ```text
+  Your Split Your Trip sign-in code
+  ```
+- **Body**: 
+  Copy and paste the complete content of:
+  [`supabase/templates/magic_link.html`](./magic_link.html)
+2. Click **Save Changes**.
+
+---
+
+## 4. Important Supabase Auth Configuration
 
 To ensure smooth OTP delivery and compatibility with the mobile app:
 1. In Supabase Dashboard, navigate to **Authentication** -> **URL Configuration** / **Auth Settings**.

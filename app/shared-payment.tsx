@@ -63,6 +63,7 @@ export default function SharedPaymentScreen() {
     loadTripDetails,
     addExpense,
     findOrCreateFriendSplitTrip,
+    getOrCreatePersonalTrip,
   } = useTripStore();
   const { contacts, initContacts, isLoading: contactsLoading } = useContactsStore();
   const { user, profile } = useAuthStore();
@@ -79,6 +80,7 @@ export default function SharedPaymentScreen() {
     targetPhone?: string;
     targetProfileId?: string;
     amount?: string;
+    title?: string;
     description?: string;
     category?: string;
     receiverName?: string;
@@ -98,8 +100,11 @@ export default function SharedPaymentScreen() {
     'super.money' | 'gpay' | 'phonepe' | 'paytm' | 'cred' | 'bhim' | 'navi' | 'amazon_pay' | 'whatsapp' | 'unknown'
   >('unknown');
   const [amountRupees, setAmountRupees] = useState(params.amount || '');
+  const [expenseTitle, setExpenseTitle] = useState(params.title || '');
   const [receiverName, setReceiverName] = useState(params.receiverName || '');
-  const [description, setDescription] = useState(params.description || '');
+  const [description, setDescription] = useState(
+    params.description || (params.receiverName ? `Paid to ${params.receiverName}` : '')
+  );
   const [upiTxnId, setUpiTxnId] = useState(params.upiTxnId || '');
   const [suggestedCategory, setSuggestedCategory] = useState<string>(params.category || 'General');
 
@@ -263,7 +268,12 @@ export default function SharedPaymentScreen() {
       if (params.amount || params.ocrAttempted === '1') {
         if (params.amount) setAmountRupees(params.amount);
         else setShowEditFields(true);
-        if (params.description) setDescription(params.description);
+        if (params.title) setExpenseTitle(params.title);
+        if (params.description) {
+          setDescription(params.description);
+        } else if (params.receiverName) {
+          setDescription(`Paid to ${params.receiverName}`);
+        }
         if (params.category) setSuggestedCategory(params.category);
         if (params.receiverName) setReceiverName(params.receiverName);
         if (params.upiTxnId) setUpiTxnId(params.upiTxnId);
@@ -291,9 +301,13 @@ export default function SharedPaymentScreen() {
       setAmountRupees(rupees % 1 === 0 ? rupees.toString() : rupees.toFixed(2));
     }
     if (parsed.receiverName) {
-      setDescription(`Payment to ${parsed.receiverName}`);
+      setDescription(`Paid to ${parsed.receiverName}`);
+    } else if (parsed.billNumber) {
+      setDescription(`Bill #${parsed.billNumber}`);
     } else if (parsed.app === 'super.money') {
       setDescription('Payment via super.money');
+    } else if (parsed.app && parsed.app !== 'unknown') {
+      setDescription(`Payment via ${parsed.app.toUpperCase()}`);
     } else {
       setDescription('UPI Payment');
     }
@@ -391,12 +405,16 @@ export default function SharedPaymentScreen() {
     paymentDesc: string;
     prefillReceiver: string;
   }) => {
+    const cleanTitle = expenseTitle.trim();
+    const cleanNotes = opts.paymentDesc.trim();
     router.push({
       pathname: '/trip/[id]/add',
       params: {
         id: opts.tripId,
         prefillAmount: amountRupees,
-        prefillDescription: opts.paymentDesc,
+        prefillTitle: cleanTitle,
+        prefillNotes: cleanNotes,
+        prefillDescription: cleanTitle || cleanNotes,
         prefillReceiver: opts.prefillReceiver,
         prefillCategory: suggestedCategory,
         upiTxnId: upiTxnId,
@@ -477,11 +495,19 @@ export default function SharedPaymentScreen() {
       return;
     }
 
+    const resolvedTitle = expenseTitle.trim() || opts.paymentDesc.trim() || 'Shared Payment';
+    const resolvedNotes =
+      expenseTitle.trim() && opts.paymentDesc.trim() && opts.paymentDesc.trim() !== expenseTitle.trim()
+        ? opts.paymentDesc.trim()
+        : null;
+
     const saved = await addExpense({
       tripId: opts.tripId,
       paidByMemberId: myMember.id,
       amountPaise,
-      description: opts.paymentDesc.trim() || 'Shared Payment',
+      description: resolvedTitle,
+      notes: resolvedNotes,
+      paidTo: receiverName.trim() || null,
       category: suggestedCategory || 'General',
       paymentMode: 'upi',
       splitType: 'equal',
@@ -528,12 +554,12 @@ export default function SharedPaymentScreen() {
       if (targetTrip) {
         const paymentDesc =
           description.trim() ||
-          (receiverName ? `Payment to ${receiverName}` : `Payment with ${friend.name}`);
+          (receiverName ? `Paid to ${receiverName}` : `Payment with ${friend.name}`);
         if (shareMode === 'instant_split') {
           await saveDirectEqualSplit({
             tripId: targetTrip.id,
             paymentDesc,
-            prefillReceiver: friend.name.trim(),
+            prefillReceiver: receiverName.trim() || friend.name.trim(),
             isFriendSplit: true,
             friend,
           });
@@ -541,13 +567,40 @@ export default function SharedPaymentScreen() {
           openManualExpenseForm({
             tripId: targetTrip.id,
             paymentDesc,
-            prefillReceiver: friend.name.trim(),
+            prefillReceiver: receiverName.trim() || friend.name.trim(),
           });
         }
       }
     } catch (e) {
       console.log('Error routing to friend trip:', e);
       Alert.alert('Error', 'Could not process expense for this friend.');
+    } finally {
+      setIsNavigating(false);
+      setSelectedDestinationId(null);
+    }
+  };
+
+  // Handle selecting Personal Expense (You)
+  const handleSelectPersonal = async () => {
+    if (isNavigating) return;
+    setIsNavigating(true);
+    setSelectedDestinationId('__personal__');
+
+    try {
+      const personalTrip = await getOrCreatePersonalTrip();
+      if (personalTrip) {
+        const paymentDesc =
+          description.trim() ||
+          (receiverName ? `Paid to ${receiverName}` : 'Personal Expense');
+        openManualExpenseForm({
+          tripId: personalTrip.id,
+          paymentDesc,
+          prefillReceiver: receiverName || 'You',
+        });
+      }
+    } catch (e) {
+      console.log('Error routing to personal trip:', e);
+      Alert.alert('Error', 'Could not open personal expense.');
     } finally {
       setIsNavigating(false);
       setSelectedDestinationId(null);
@@ -563,7 +616,7 @@ export default function SharedPaymentScreen() {
     try {
       const paymentDesc =
         description.trim() ||
-        (receiverName ? `Payment to ${receiverName}` : 'UPI Payment');
+        (receiverName ? `Paid to ${receiverName}` : 'UPI Payment');
       if (shareMode === 'instant_split') {
         await saveDirectEqualSplit({
           tripId,
@@ -599,7 +652,7 @@ export default function SharedPaymentScreen() {
           const tripId = target.tripId || target.targetId;
           const paymentDesc =
             description.trim() ||
-            (receiverName ? `Payment to ${receiverName}` : 'UPI Payment');
+            (receiverName ? `Paid to ${receiverName}` : 'UPI Payment');
           await saveDirectEqualSplit({
             tripId,
             paymentDesc,
@@ -624,11 +677,11 @@ export default function SharedPaymentScreen() {
           if (resolvedTrip) {
             const paymentDesc =
               description.trim() ||
-              (receiverName ? `Payment to ${receiverName}` : `Payment with ${matchedContact.name}`);
+              (receiverName ? `Paid to ${receiverName}` : `Payment with ${matchedContact.name}`);
             await saveDirectEqualSplit({
               tripId: resolvedTrip.id,
               paymentDesc,
-              prefillReceiver: matchedContact.name.trim(),
+              prefillReceiver: receiverName.trim() || matchedContact.name.trim(),
               isFriendSplit: true,
               friend: matchedContact,
             });
@@ -931,9 +984,19 @@ export default function SharedPaymentScreen() {
                   </Text>
 
 
+                  {expenseTitle.trim() ? (
+                    <Text style={[styles.detectedReceiver, { color: colors.text, fontWeight: '700' }]} numberOfLines={1}>
+                      {expenseTitle.trim()}
+                    </Text>
+                  ) : null}
+
                   {receiverName && hasAmount ? (
                     <Text style={[styles.detectedReceiver, { color: colors.textSecondary }]} numberOfLines={1}>
                       Paid to <Text style={{ fontWeight: '700', color: colors.text }}>{receiverName}</Text>
+                    </Text>
+                  ) : description ? (
+                    <Text style={[styles.detectedReceiver, { color: colors.textSecondary }]} numberOfLines={1}>
+                      {description}
                     </Text>
                   ) : (
                     <Text style={[styles.detectedReceiver, { color: colors.textSecondary }]}>
@@ -1011,6 +1074,30 @@ export default function SharedPaymentScreen() {
                   />
 
 
+                  <Text style={[styles.inputLabel, { color: colors.textSecondary }]}>Title</Text>
+                  <TextInput
+                    style={[
+                      styles.input,
+                      { backgroundColor: colors.inputBackground, borderColor: colors.border, color: colors.text },
+                    ]}
+                    value={expenseTitle}
+                    onChangeText={setExpenseTitle}
+                    placeholder="e.g. Dinner, Cab, Groceries"
+                    placeholderTextColor={colors.textMuted}
+                  />
+
+                  <Text style={[styles.inputLabel, { color: colors.textSecondary }]}>Description</Text>
+                  <TextInput
+                    style={[
+                      styles.input,
+                      { backgroundColor: colors.inputBackground, borderColor: colors.border, color: colors.text },
+                    ]}
+                    value={description}
+                    onChangeText={setDescription}
+                    placeholder="e.g. Paid to merchant"
+                    placeholderTextColor={colors.textMuted}
+                  />
+
                   <Text style={[styles.inputLabel, { color: colors.textSecondary }]}>Paid To / Receiver</Text>
                   <TextInput
                     style={[
@@ -1020,7 +1107,9 @@ export default function SharedPaymentScreen() {
                     value={receiverName}
                     onChangeText={text => {
                       setReceiverName(text);
-                      setDescription(`Payment to ${text}`);
+                      if (!description.trim() || /^Paid\s*to\s+/i.test(description.trim())) {
+                        setDescription(text.trim() ? `Paid to ${text.trim()}` : '');
+                      }
                     }}
                   />
 
@@ -1289,6 +1378,49 @@ export default function SharedPaymentScreen() {
             >
               Trips ({filteredTrips.length})
             </Text>
+          </TouchableOpacity>
+        </View>
+
+        {/* PINNED TOP OPTION: PERSONAL EXPENSE (YOU) */}
+        <View style={[styles.listSection, { marginBottom: 16 }]}>
+          <TouchableOpacity
+            style={[
+              styles.cardGroup,
+              styles.itemRow,
+              {
+                backgroundColor: colors.card,
+                borderColor: colors.primary,
+                borderWidth: 1.2,
+              },
+              selectedDestinationId === '__personal__' && { backgroundColor: colors.primaryLight },
+            ]}
+            onPress={handleSelectPersonal}
+            disabled={isNavigating}
+            activeOpacity={0.75}
+          >
+            <View style={[styles.tripIconCircle, { backgroundColor: colors.primaryLight }]}>
+              <Ionicons name="person" size={20} color={colors.primary} />
+            </View>
+            <View style={styles.itemDetails}>
+              <View style={styles.itemNameRow}>
+                <Text style={[styles.itemName, { color: colors.text }]} numberOfLines={1}>
+                  Personal Expense (You)
+                </Text>
+                <View style={[styles.tripBadge, { backgroundColor: colors.primaryLight }]}>
+                  <Text style={[styles.tripBadgeText, { color: colors.primary }]}>PRIVATE</Text>
+                </View>
+              </View>
+              <Text style={[styles.itemSub, { color: colors.textSecondary }]} numberOfLines={1}>
+                Log privately for yourself (not split with others)
+              </Text>
+            </View>
+            {selectedDestinationId === '__personal__' ? (
+              <ActivityIndicator size="small" color={colors.primary} />
+            ) : (
+              <View style={[styles.sendCircle, { backgroundColor: colors.primaryLight }]}>
+                <Ionicons name="arrow-forward" size={16} color={colors.primary} />
+              </View>
+            )}
           </TouchableOpacity>
         </View>
 

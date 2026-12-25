@@ -10,18 +10,15 @@ import {
   ScrollView,
   ActivityIndicator,
   Keyboard,
-  Switch,
   Alert,
   Platform,
   Image,
   KeyboardAvoidingView,
-  Linking,
   BackHandler,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import * as Location from 'expo-location';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
 import { useTripStore, findMyMember } from '../../../src/features/trips/useTripStore';
@@ -37,6 +34,8 @@ import { sendAutomatedWhatsAppExpenseAlert } from '../../../src/services/whatsap
 import BillScannerModal, { ScannedBillResult } from '../../../src/components/BillScannerModal';
 import { scaleFont } from '../../../src/theme/responsive';
 import { ChangeEntityModal, SelectedEntity } from '../../../src/components/ChangeEntityModal';
+import ExpenseLocationPicker from '../../../src/components/ExpenseLocationPicker';
+import { LocationSelection, saveRecentLocation } from '../../../src/services/locationService';
 
 const CATEGORIES = ['Food', 'Stay', 'Fuel', 'Tickets', 'Groceries', 'General'];
 
@@ -45,6 +44,8 @@ export default function AddExpenseScreen() {
     id,
     expenseId,
     prefillAmount,
+    prefillTitle,
+    prefillNotes,
     prefillDescription,
     prefillCategory,
     prefillReceiver,
@@ -60,6 +61,8 @@ export default function AddExpenseScreen() {
     id: string;
     expenseId?: string;
     prefillAmount?: string;
+    prefillTitle?: string;
+    prefillNotes?: string;
     prefillDescription?: string;
     prefillCategory?: string;
     prefillReceiver?: string;
@@ -86,6 +89,7 @@ export default function AddExpenseScreen() {
     updateExpense,
     moveExpenseToTrip,
     findOrCreateFriendSplitTrip,
+    getOrCreatePersonalTrip,
     loadTripDetails,
   } = useTripStore();
   const { colors, isDark } = useTheme();
@@ -115,7 +119,12 @@ export default function AddExpenseScreen() {
   const handleSelectNewEntity = async (entity: SelectedEntity) => {
     setShowChangeEntityModal(false);
     let newTripId = entity.type === 'trip' ? entity.id : '';
-    if (entity.type === 'friend' && entity.friend) {
+    if (entity.type === 'personal') {
+      const personalTrip = await getOrCreatePersonalTrip();
+      if (personalTrip) {
+        newTripId = personalTrip.id;
+      }
+    } else if (entity.type === 'friend' && entity.friend) {
       const friendTrip = await findOrCreateFriendSplitTrip(entity.friend);
       if (friendTrip) {
         newTripId = friendTrip.id;
@@ -141,6 +150,11 @@ export default function AddExpenseScreen() {
   const myMember = React.useMemo(() => {
     return findMyMember(members, user?.id, currentUserPhone);
   }, [members, user?.id, currentUserPhone]);
+
+  const orderedMembers = React.useMemo(() => {
+    if (!myMember) return members;
+    return [myMember, ...members.filter(m => m.id !== myMember.id)];
+  }, [members, myMember]);
 
   const getMemberDisplayName = React.useCallback(
     (m: TripMember) => {
@@ -184,8 +198,20 @@ export default function AddExpenseScreen() {
     }
     return null;
   }, [currentTrip, members, expenses, amountRupees, expenseId]);
-  const [description, setDescription] = useState(
-    existingExpense?.description || prefillDescription || ''
+  const [title, setTitle] = useState(() => {
+    if (existingExpense) return existingExpense.description || '';
+    if (prefillTitle !== undefined) return prefillTitle;
+    if (prefillNotes || prefillReceiver) return '';
+    return prefillDescription || '';
+  });
+  const [notes, setNotes] = useState(() => {
+    if (existingExpense) return existingExpense.notes || '';
+    if (prefillNotes) return prefillNotes;
+    if (prefillReceiver) return `Paid to ${prefillReceiver}`;
+    return '';
+  });
+  const [paidTo, setPaidTo] = useState(
+    existingExpense?.paid_to || prefillReceiver || ''
   );
   const [category, setCategory] = useState(
     existingExpense?.category || prefillCategory || 'Food'
@@ -247,11 +273,15 @@ export default function AddExpenseScreen() {
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Location attachment state (default: turned off)
-  const [useLocation, setUseLocation] = useState(false);
-  const [locationName, setLocationName] = useState<string | null>(null);
-  const [coords, setCoords] = useState<{ latitude: number; longitude: number } | null>(null);
-  const [fetchingLocation, setFetchingLocation] = useState(false);
+  // Location attachment state (always ON by default for new expenses)
+  const [useLocation, setUseLocation] = useState(!expenseId || Boolean(existingExpense?.location));
+  const [locationName, setLocationName] = useState<string | null>(existingExpense?.location || null);
+  const [coords, setCoords] = useState<{ latitude: number; longitude: number } | null>(
+    existingExpense?.latitude && existingExpense?.longitude
+      ? { latitude: Number(existingExpense.latitude), longitude: Number(existingExpense.longitude) }
+      : null
+  );
+  const [selectedLocationMeta, setSelectedLocationMeta] = useState<LocationSelection | null>(null);
 
   // Ticket / Receipt / Document attachment state
   const initialAttachment =
@@ -292,7 +322,8 @@ export default function AddExpenseScreen() {
           params: {
             imageUri: attachmentUri || paramAttachmentUri || '',
             amount: amountRupees,
-            description: description,
+            title: title,
+            description: notes || title,
             category: category,
             receiverName: prefillReceiver || '',
             detectedApp: detectedApp || paramPaymentApp || '',
@@ -315,7 +346,8 @@ export default function AddExpenseScreen() {
     attachmentUri,
     paramAttachmentUri,
     amountRupees,
-    description,
+    title,
+    notes,
     category,
     prefillReceiver,
     detectedApp,
@@ -345,8 +377,11 @@ export default function AddExpenseScreen() {
         setCustomAmounts(equalInputs(inputPaise(String(scanned.amount)) || 0, selectedParticipants));
       }
     }
-    if (scanned.description) {
-      setDescription(scanned.description);
+    if (scanned.receiverName) {
+      setPaidTo(scanned.receiverName);
+      setNotes(`Paid to ${scanned.receiverName}`);
+    } else if (scanned.description) {
+      setNotes(scanned.description);
     }
     if (scanned.category) {
       setCategory(scanned.category);
@@ -442,7 +477,9 @@ export default function AddExpenseScreen() {
     if (existingExpense && !hasLoadedExistingExpenseRef.current) {
       hasLoadedExistingExpenseRef.current = true;
       setAmountRupees((existingExpense.amount / 100).toString());
-      setDescription(existingExpense.description);
+      setTitle(existingExpense.description || '');
+      setNotes(existingExpense.notes || '');
+      setPaidTo(existingExpense.paid_to || '');
       setCategory(existingExpense.category || 'Food');
       setPaymentMode((existingExpense.payment_mode as PaymentMode) || 'upi');
       setSplitType(existingExpense.split_type && existingExpense.split_type !== 'equal' ? 'custom' : 'equal');
@@ -496,13 +533,23 @@ export default function AddExpenseScreen() {
   React.useEffect(() => {
     if (!existingExpense) {
       if (prefillAmount) setAmountRupees(prefillAmount);
-      if (prefillDescription) setDescription(prefillDescription);
+      if (prefillTitle !== undefined) {
+        setTitle(prefillTitle);
+      } else if (!prefillNotes && !prefillReceiver && prefillDescription) {
+        setTitle(prefillDescription);
+      }
+      if (prefillNotes) {
+        setNotes(prefillNotes);
+      } else if (prefillReceiver) {
+        setNotes(`Paid to ${prefillReceiver}`);
+      }
+      if (prefillReceiver) setPaidTo(prefillReceiver);
       if (prefillCategory && CATEGORIES.includes(prefillCategory)) setCategory(prefillCategory);
       if (prefillPaymentMode && ['upi', 'cash', 'other'].includes(prefillPaymentMode.toLowerCase())) {
         setPaymentMode(prefillPaymentMode.toLowerCase() as PaymentMode);
       }
     }
-  }, [prefillAmount, prefillDescription, prefillCategory, prefillPaymentMode, existingExpense]);
+  }, [prefillAmount, prefillTitle, prefillNotes, prefillDescription, prefillReceiver, prefillCategory, prefillPaymentMode, existingExpense]);
 
   React.useEffect(() => {
     if (members.length > 0 && !existingExpense) {
@@ -582,8 +629,13 @@ export default function AddExpenseScreen() {
       setErrorMsg('Please enter a valid amount');
       return;
     }
-    if (!description.trim()) {
-      setErrorMsg('Please enter a description');
+    const finalTitle = title.trim() || notes.trim();
+    const finalNotes =
+      title.trim() && notes.trim() && notes.trim() !== title.trim()
+        ? notes.trim()
+        : null;
+    if (!finalTitle) {
+      setErrorMsg('Please enter a title or description');
       return;
     }
     let targetPaidBy = paidBy;
@@ -642,7 +694,9 @@ export default function AddExpenseScreen() {
         tripId: finalTripId,
         expenseId,
         amountPaise,
-        description: description.trim(),
+        description: finalTitle,
+        notes: finalNotes,
+        paidTo: paidTo.trim() || null,
         category,
         paidByMemberId: targetPaidBy,
         paymentMode,
@@ -665,7 +719,9 @@ export default function AddExpenseScreen() {
         tripId: finalTripId,
         paidByMemberId: targetPaidBy,
         amountPaise,
-        description: description.trim(),
+        description: finalTitle,
+        notes: finalNotes,
+        paidTo: paidTo.trim() || null,
         category,
         paymentMode,
         splitType,
@@ -684,6 +740,20 @@ export default function AddExpenseScreen() {
 
     setSaving(false);
     if (success) {
+      if (useLocation && locationName) {
+        const parts = locationName.split(',').map(p => p.trim()).filter(Boolean);
+        saveRecentLocation(
+          selectedLocationMeta || {
+            label: locationName,
+            title: parts[0] || locationName,
+            subtitle: parts.slice(1).join(', '),
+            latitude: coords?.latitude ?? null,
+            longitude: coords?.longitude ?? null,
+            source: 'manual',
+          }
+        ).catch(() => {});
+      }
+
       // Automatically dispatch WhatsApp notification in background without leaving the app
       const trip = currentTrip || trips.find(t => t.id === finalTripId);
       const payerMem = members.find(m => m.id === targetPaidBy);
@@ -702,7 +772,7 @@ export default function AddExpenseScreen() {
       sendAutomatedWhatsAppExpenseAlert({
         tripId: finalTripId,
         tripName: tripTitle,
-        expenseDescription: description.trim(),
+        expenseDescription: finalTitle,
         amountPaise,
         currency: trip?.currency || 'INR',
         payerName,
@@ -755,7 +825,7 @@ export default function AddExpenseScreen() {
     >
       <ScrollView
         style={[styles.container, { backgroundColor: colors.background }]}
-        contentContainerStyle={[styles.content, { paddingBottom: Math.max(insets.bottom, 24) + 120 }]}
+        contentContainerStyle={[styles.content, { maxWidth: 840, width: '100%', alignSelf: 'center', paddingBottom: Math.max(insets.bottom, 24) + 120 }]}
         automaticallyAdjustKeyboardInsets={true}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
@@ -937,9 +1007,9 @@ export default function AddExpenseScreen() {
         />
       </View>
 
-      {/* Description */}
+      {/* Title */}
       <View style={styles.fieldGroup}>
-        <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>Description</Text>
+        <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>Title</Text>
         <TextInput
           style={[
             styles.textInput,
@@ -951,8 +1021,34 @@ export default function AddExpenseScreen() {
           ]}
           placeholder="e.g. Dinner, Drinks, Fuel, Hotel"
           placeholderTextColor={colors.textMuted}
-          value={description}
-          onChangeText={setDescription}
+          value={title}
+          onChangeText={setTitle}
+        />
+      </View>
+
+      {/* Description (auto-filled with Paid to from OCR) */}
+      <View style={styles.fieldGroup}>
+        <View style={styles.labelWithHint}>
+          <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>Description</Text>
+          <Text style={[styles.hintText, { color: colors.textMuted }]}>
+            {/^Paid\s*to\s+/i.test(notes.trim()) ? 'Auto-filled from OCR' : 'Optional'}
+          </Text>
+        </View>
+        <TextInput
+          style={[
+            styles.textInput,
+            {
+              backgroundColor: colors.inputBackground,
+              borderColor: colors.border,
+              color: colors.text,
+              minHeight: 46,
+            },
+          ]}
+          placeholder="e.g. Paid to merchant, notes..."
+          placeholderTextColor={colors.textMuted}
+          value={notes}
+          onChangeText={setNotes}
+          multiline
         />
       </View>
 
@@ -1025,7 +1121,7 @@ export default function AddExpenseScreen() {
       <View style={styles.fieldGroup}>
         <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>Who Paid?</Text>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipsScroll}>
-          {members.map(m => {
+          {orderedMembers.map(m => {
             const isSelected = paidBy === m.id || Boolean(m.profile_id && paidBy === m.profile_id);
             return (
               <TouchableOpacity
@@ -1054,118 +1150,38 @@ export default function AddExpenseScreen() {
         </ScrollView>
       </View>
 
-      {/* Location Option Card (Default Off - asks permission when turned on) */}
-      <View style={styles.fieldGroup}>
-        <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>Location</Text>
-        <View
-          style={[
-            styles.locationCard,
-            {
-              backgroundColor: colors.card,
-              borderColor: useLocation ? colors.primary : colors.border,
-            },
-          ]}
-        >
-          <View style={styles.locationTopRow}>
-            <View style={[styles.locationIconBox, { backgroundColor: colors.primaryLight }]}>
-              <Ionicons name="location" size={20} color={colors.primary} />
-            </View>
-            <View style={{ flex: 1, marginRight: 10 }}>
-              <Text style={[styles.locationTitle, { color: colors.text }]}>Use this location</Text>
-              <Text style={[styles.locationSubtitle, { color: colors.textSecondary }]}>
-                {fetchingLocation
-                  ? 'Detecting current location...'
-                  : useLocation && locationName
-                  ? locationName
-                  : 'Tag this expense with your current location'}
-              </Text>
-            </View>
-            {fetchingLocation ? (
-              <ActivityIndicator size="small" color={colors.primary} />
-            ) : (
-              <Switch
-                value={useLocation}
-                onValueChange={async (val: boolean) => {
-                  if (!val) {
-                    setUseLocation(false);
-                    setLocationName(null);
-                    setCoords(null);
-                    return;
-                  }
-
-                  setFetchingLocation(true);
-                  try {
-                    const { status } = await Location.requestForegroundPermissionsAsync();
-                    if (status !== 'granted') {
-                      Alert.alert(
-                        'Location Permission Required',
-                        'Please allow location access to tag where this expense occurred.'
-                      );
-                      setUseLocation(false);
-                      setFetchingLocation(false);
-                      return;
-                    }
-
-                    setUseLocation(true);
-                    const loc = await Location.getCurrentPositionAsync({
-                      accuracy: Location.Accuracy.Balanced,
-                    });
-
-                    const lat = loc.coords.latitude;
-                    const lng = loc.coords.longitude;
-                    setCoords({ latitude: lat, longitude: lng });
-
-                    try {
-                      const reverse = await Location.reverseGeocodeAsync({
-                        latitude: lat,
-                        longitude: lng,
-                      });
-                      if (reverse && reverse.length > 0) {
-                        const item = reverse[0];
-                        const parts = [
-                          item.name || item.street,
-                          item.district || item.subregion || item.city,
-                          item.region || item.country,
-                        ].filter(Boolean);
-                        setLocationName(
-                          parts.length > 0
-                            ? parts.join(', ')
-                            : `${lat.toFixed(4)}, ${lng.toFixed(4)}`
-                        );
-                      } else {
-                        setLocationName(`${lat.toFixed(4)}, ${lng.toFixed(4)}`);
-                      }
-                    } catch {
-                      setLocationName(`${lat.toFixed(4)}, ${lng.toFixed(4)}`);
-                    }
-                  } catch (err: any) {
-                    Alert.alert('Location Error', err?.message || 'Could not fetch current location.');
-                    setUseLocation(false);
-                  } finally {
-                    setFetchingLocation(false);
-                  }
-                }}
-                trackColor={{ false: isDark ? '#334155' : '#CBD5E1', true: colors.primary }}
-                thumbColor={Platform.OS === 'android' ? '#FFFFFF' : undefined}
-              />
-            )}
-          </View>
-
-          {useLocation && locationName && (
-            <View
-              style={[
-                styles.locationChip,
-                { backgroundColor: colors.inputBackground, borderColor: colors.borderLight },
-              ]}
-            >
-              <Ionicons name="navigate-circle" size={15} color={colors.primary} />
-              <Text style={[styles.locationChipText, { color: colors.text }]} numberOfLines={1}>
-                {locationName}
-              </Text>
-            </View>
-          )}
-        </View>
-      </View>
+      {/* Location Option Card (Always ON by default with Smart Location Picker) */}
+      <ExpenseLocationPicker
+        enabled={useLocation}
+        onToggleEnabled={val => {
+          setUseLocation(val);
+          if (!val) {
+            setLocationName(null);
+            setCoords(null);
+            setSelectedLocationMeta(null);
+          }
+        }}
+        locationName={locationName}
+        coords={coords}
+        onSelectLocation={selection => {
+          if (!selection) {
+            setLocationName(null);
+            setCoords(null);
+            setSelectedLocationMeta(null);
+            return;
+          }
+          setUseLocation(true);
+          setLocationName(selection.label);
+          setCoords(
+            selection.latitude != null && selection.longitude != null
+              ? { latitude: selection.latitude, longitude: selection.longitude }
+              : null
+          );
+          setSelectedLocationMeta(selection);
+        }}
+        autoDetectOnMount={!expenseId}
+        tripExpenses={expenses.filter(e => e.trip_id === (targetTripId || id))}
+      />
 
       {/* Attach Ticket, Receipt or Document */}
       <View style={styles.fieldGroup}>
@@ -1400,7 +1416,7 @@ export default function AddExpenseScreen() {
             },
           ]}
         >
-          {members.map(m => {
+          {orderedMembers.map(m => {
             const isSelected = selectedParticipants.includes(m.id);
             const equalShare = inputPaise(equalAmounts[m.id] ?? '');
 

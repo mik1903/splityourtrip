@@ -51,6 +51,53 @@ if (isGoogleSigninAvailable) {
 // Complete any auth session started in the browser
 WebBrowser.maybeCompleteAuthSession();
 
+const SMTP_REQUEST_TIMEOUT_MS = 25000;
+const AUTH_ACTION_TIMEOUT_MS = 20000;
+
+const getAuthRedirectUrl = (): string =>
+  Platform.OS === 'web' && typeof window !== 'undefined' && window.location?.origin
+    ? window.location.origin
+    : 'splityourtrip://';
+
+const formatAuthEmailError = (err: any, fallback: string): Error => {
+  const rawMsg = String(err?.message || '').trim();
+  const lower = rawMsg.toLowerCase();
+  const code = String(err?.code || '').toLowerCase();
+
+  if (
+    rawMsg === '{}' ||
+    lower.includes('network request failed') ||
+    lower.includes('failed to fetch') ||
+    lower.includes('network error') ||
+    err?.status === 503 ||
+    err?.name === 'AuthRetryableFetchError'
+  ) {
+    return new Error('Network error. Please check your internet connection and try again.');
+  }
+
+  if (
+    code === 'over_email_send_rate_limit' ||
+    lower.includes('rate limit') ||
+    lower.includes('only request this after') ||
+    err?.status === 429
+  ) {
+    const secMatch = rawMsg.match(/(\d+)\s*seconds?/i);
+    if (secMatch) {
+      return new Error(`Please wait ${secMatch[1]} seconds before requesting another email.`);
+    }
+    if (lower.includes('email rate limit exceeded')) {
+      return new Error('Too many emails sent recently. Please wait a few minutes and try again.');
+    }
+    return new Error('Please wait 60 seconds before requesting another email.');
+  }
+
+  return new Error(rawMsg || fallback);
+};
+
+// Tracks a recovery OTP already verified during the current reset attempt so
+// retrying after a password-policy error doesn't fail on a single-use token.
+let verifiedRecoveryAttempt: { email: string; otp: string; verifiedAt: number } | null = null;
+
 // Helper to guard any promise with a fast timeout
 const withTimeout = <T>(promise: PromiseLike<T>, ms = 6000): Promise<T> =>
   Promise.race([
@@ -159,6 +206,9 @@ function parseAuthUrlParams(url: string): Record<string, string> {
 let inFlightAuthPromise: Promise<{ success: boolean; error: Error | null }> | null = null;
 let lastHandledAuthCode: string | null = null;
 let lastHandledAuthCodeTime = 0;
+const profileFetchTimestamps: Record<string, number> = {};
+const profileFetchInFlight: Record<string, Promise<Profile | null> | undefined> = {};
+const PROFILE_FETCH_COOLDOWN_MS = 20000;
 
 interface AuthState {
   user: { id: string; email?: string } | null;
@@ -166,7 +216,7 @@ interface AuthState {
   isLoading: boolean;
   isConfigured: boolean;
   initialize: () => Promise<void>;
-  fetchProfile: (userId?: string) => Promise<Profile | null>;
+  fetchProfile: (userId?: string, forceRefresh?: boolean) => Promise<Profile | null>;
   signInWithPassword: (email: string, password: string) => Promise<{ error: Error | null }>;
   sendPasswordResetEmail: (email: string) => Promise<{ error: Error | null }>;
   resetPasswordWithOtp: (email: string, otp: string, newPassword: string) => Promise<{ error: Error | null }>;
@@ -211,25 +261,29 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     AppStorage.setItem('@splityourtrip_last_login_at', String(now)).catch(() => {});
   },
 
-  fetchProfile: async (userId?: string) => {
+  fetchProfile: async (userId?: string, forceRefresh = false) => {
     try {
       const targetUserId = userId || get().user?.id || get().profile?.id;
       if (!targetUserId || !isValidUUID(targetUserId)) {
         return get().profile;
       }
 
-      if (isSupabaseConfigured) {
-        let profileRow: any = null;
-        try {
-          const { data } = await supabase
-            .from('profiles')
-            .select('*')
-            .eq('id', targetUserId)
-            .maybeSingle();
-          if (data) profileRow = data;
-        } catch {}
+      if (!forceRefresh) {
+        const lastFetched = profileFetchTimestamps[targetUserId] || 0;
+        if (
+          Date.now() - lastFetched < PROFILE_FETCH_COOLDOWN_MS &&
+          get().profile?.id === targetUserId
+        ) {
+          return get().profile;
+        }
+        const existing = profileFetchInFlight[targetUserId];
+        if (existing) return existing;
+      }
 
-        if (!profileRow) {
+      if (isSupabaseConfigured) {
+        const task = (async (): Promise<Profile | null> => {
+          profileFetchTimestamps[targetUserId] = Date.now();
+          let profileRow: any = null;
           try {
             const { data } = await supabase
               .from('profiles')
@@ -238,39 +292,58 @@ export const useAuthStore = create<AuthState>((set, get) => ({
               .maybeSingle();
             if (data) profileRow = data;
           } catch {}
-        }
 
-        if (profileRow && get().user?.id === targetUserId) {
-          const resolvedCurrency = profileRow.currency || get().profile?.currency || 'INR';
-          if (resolvedCurrency) {
-            await setUserCurrencyPreference(resolvedCurrency);
+          if (!profileRow) {
+            try {
+              const { data } = await supabase
+                .from('profiles')
+                .select('*')
+                .eq('id', targetUserId)
+                .maybeSingle();
+              if (data) profileRow = data;
+            } catch {}
           }
 
-          const updatedProfile: Profile = {
-            id: targetUserId,
-            full_name: profileRow.full_name || profileRow.name || get().profile?.full_name || 'Traveler',
-            name: profileRow.name || profileRow.full_name || get().profile?.name || 'Traveler',
-            avatar_url: profileRow.avatar_url || null,
-            phone_number: profileRow.phone_number || null,
-            currency: resolvedCurrency,
-            country: profileRow.country || get().profile?.country || 'India',
-            upi_id: profileRow.upi_id || '',
-            created_at: profileRow.created_at,
-            updated_at: profileRow.updated_at,
-          };
+          if (profileRow && get().user?.id === targetUserId) {
+            const resolvedCurrency = profileRow.currency || get().profile?.currency || 'INR';
+            if (resolvedCurrency) {
+              await setUserCurrencyPreference(resolvedCurrency);
+            }
 
-          try {
-            await AppStorage.setItem(`@splityourtrip_user_profile_${targetUserId}`, JSON.stringify(updatedProfile));
-            await AppStorage.setItem(
-              '@splityourtrip_last_active_profile',
-              JSON.stringify({ ...updatedProfile, email: get().user?.email })
-            );
-          } catch {}
+            const updatedProfile: Profile = {
+              id: targetUserId,
+              full_name: profileRow.full_name || profileRow.name || get().profile?.full_name || 'Traveler',
+              name: profileRow.name || profileRow.full_name || get().profile?.name || 'Traveler',
+              avatar_url: profileRow.avatar_url || null,
+              phone_number: profileRow.phone_number || null,
+              currency: resolvedCurrency,
+              country: profileRow.country || get().profile?.country || 'India',
+              upi_id: profileRow.upi_id || '',
+              created_at: profileRow.created_at,
+              updated_at: profileRow.updated_at,
+            };
 
-          if (get().user?.id !== targetUserId) return get().profile;
-          set({ profile: updatedProfile });
-          return updatedProfile;
-        }
+            try {
+              await AppStorage.setItem(`@splityourtrip_user_profile_${targetUserId}`, JSON.stringify(updatedProfile));
+              await AppStorage.setItem(
+                '@splityourtrip_last_active_profile',
+                JSON.stringify({ ...updatedProfile, email: get().user?.email })
+              );
+            } catch {}
+
+            if (get().user?.id !== targetUserId) return get().profile;
+            profileFetchTimestamps[targetUserId] = Date.now();
+            set({ profile: updatedProfile });
+            return updatedProfile;
+          }
+
+          return get().profile;
+        })().finally(() => {
+          delete profileFetchInFlight[targetUserId];
+        });
+
+        profileFetchInFlight[targetUserId] = task;
+        return task;
       }
 
       return get().profile;
@@ -589,15 +662,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
           email: cleanEmail,
           password,
         }),
-        8000
+        15000
       );
     } catch (e: any) {
-      return { error: new Error(e?.message || 'Login request timed out. Please check your connection.') };
+      return { error: formatAuthEmailError(e, 'Login request timed out. Please check your connection.') };
     }
 
     const { data, error } = res;
     if (error) {
-      return { error: new Error(error.message) };
+      return { error: formatAuthEmailError(error, 'Sign in failed. Please check your credentials.') };
     }
 
     if (data?.user) {
@@ -641,26 +714,21 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       return { error: new Error('Supabase is not configured yet.') };
     }
     const cleanEmail = email.trim().toLowerCase();
+    verifiedRecoveryAttempt = null;
     try {
       // Dispatch recovery email without enumerating registered accounts.
       const { error } = await withTimeout(
-        supabase.auth.resetPasswordForEmail(cleanEmail),
-        10000
+        supabase.auth.resetPasswordForEmail(cleanEmail, {
+          redirectTo: getAuthRedirectUrl(),
+        }),
+        SMTP_REQUEST_TIMEOUT_MS
       );
       if (error) {
-        const msg = error.message?.toLowerCase() || '';
-        if (
-          msg.includes('rate limit') ||
-          msg.includes('seconds') ||
-          (error as any).code === 'over_email_send_rate_limit'
-        ) {
-          return { error: new Error('Please wait 60 seconds before requesting another recovery code.') };
-        }
-        return { error: new Error(error.message) };
+        return { error: formatAuthEmailError(error, 'Failed to send recovery email. Please try again.') };
       }
       return { error: null };
     } catch (e: any) {
-      return { error: new Error(e?.message || 'Failed to send recovery email. Please check your connection.') };
+      return { error: formatAuthEmailError(e, 'Failed to send recovery email. Please check your connection.') };
     }
   },
 
@@ -671,55 +739,79 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const cleanEmail = email.trim().toLowerCase();
     const cleanOtp = otp.trim().replace(/[^0-9a-zA-Z]/g, '');
     try {
-      // 1. Verify OTP with recovery type (supports 6 to 10 digits)
-      const { data, error: verifyError } = await withTimeout(
-        supabase.auth.verifyOtp({
-          email: cleanEmail,
-          token: cleanOtp,
-          type: 'recovery',
-        }),
-        10000
-      );
+      let verifiedUser: any = null;
+      const alreadyVerified =
+        verifiedRecoveryAttempt &&
+        verifiedRecoveryAttempt.email === cleanEmail &&
+        verifiedRecoveryAttempt.otp === cleanOtp &&
+        Date.now() - verifiedRecoveryAttempt.verifiedAt < 15 * 60 * 1000;
 
-      if (verifyError) {
-        return { error: new Error(verifyError.message) };
+      if (alreadyVerified) {
+        const { data: sessionData } = await supabase.auth.getSession();
+        if (sessionData?.session?.user?.email?.toLowerCase() === cleanEmail) {
+          verifiedUser = sessionData.session.user;
+        }
+      }
+
+      if (!verifiedUser) {
+        // 1. Verify OTP with recovery type (supports 6 to 10 digits)
+        const { data, error: verifyError } = await withTimeout(
+          supabase.auth.verifyOtp({
+            email: cleanEmail,
+            token: cleanOtp,
+            type: 'recovery',
+          }),
+          AUTH_ACTION_TIMEOUT_MS
+        );
+
+        if (verifyError) {
+          return { error: formatAuthEmailError(verifyError, 'Invalid or expired recovery code.') };
+        }
+        verifiedUser = data?.user || null;
+        verifiedRecoveryAttempt = { email: cleanEmail, otp: cleanOtp, verifiedAt: Date.now() };
       }
 
       // 2. Session is now active, update user password
-      const { error: updateError } = await withTimeout(
+      const { data: updateData, error: updateError } = await withTimeout(
         supabase.auth.updateUser({
           password: newPassword,
         }),
-        10000
+        AUTH_ACTION_TIMEOUT_MS
       );
 
-      if (updateError) return { error: new Error(updateError.message) };
+      if (updateError) {
+        return { error: formatAuthEmailError(updateError, 'Failed to update password.') };
+      }
 
-      if (data?.user) {
+      verifiedRecoveryAttempt = null;
+      const activeUser = updateData?.user || verifiedUser;
+
+      if (activeUser) {
         const fallbackName =
-          data.user.user_metadata?.full_name ||
-          data.user.user_metadata?.name ||
-          data.user.email?.split('@')[0] ||
+          activeUser.user_metadata?.full_name ||
+          activeUser.user_metadata?.name ||
+          activeUser.email?.split('@')[0] ||
           'Traveler';
 
         set({
-          user: data.user,
+          user: activeUser,
           profile: {
-            id: data.user.id,
+            id: activeUser.id,
             full_name: fallbackName,
             name: fallbackName,
             avatar_url: null,
           },
           isLoading: false,
         });
+        get().recordLoginTimestamp();
 
-        get().ensureProfile(data.user.id, fallbackName).catch(() => {});
-        syncUserData(data.user.id).catch(() => {});
+        get().ensureProfile(activeUser.id, fallbackName).catch(() => {});
+        syncUserData(activeUser.id).catch(() => {});
       }
 
       return { error: null };
     } catch (e: any) {
-      return { error: new Error(e?.message || 'Password reset failed. Please check your code and try again.') };
+      return { error: formatAuthEmailError(e, 'Password reset failed. Please check your code and try again.') };
     }
   },
 
@@ -739,22 +831,37 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       await setUserCurrencyPreference(currency);
     }
 
-    const { data, error } = await supabase.auth.signUp({
-      email: email.trim(),
-      password,
-      options: {
-        data: {
-          full_name: fullName.trim(),
-          name: fullName.trim(),
-          phone_number: phoneNumber?.trim() || null,
-          currency: currency || 'INR',
-          country: country || 'India',
-        },
-      },
-    });
+    const cleanEmail = email.trim().toLowerCase();
+    let res: any;
+    try {
+      res = await withTimeout(
+        supabase.auth.signUp({
+          email: cleanEmail,
+          password,
+          options: {
+            emailRedirectTo: getAuthRedirectUrl(),
+            data: {
+              full_name: fullName.trim(),
+              name: fullName.trim(),
+              phone_number: phoneNumber?.trim() || null,
+              currency: currency || 'INR',
+              country: country || 'India',
+            },
+          },
+        }),
+        SMTP_REQUEST_TIMEOUT_MS
+      );
+    } catch (e: any) {
+      return {
+        error: formatAuthEmailError(e, 'Could not create account. Please check your connection.'),
+        sessionActive: false,
+      };
+    }
+
+    const { data, error } = res;
 
     if (error) {
-      return { error: new Error(error.message), sessionActive: false };
+      return { error: formatAuthEmailError(error, 'Sign up failed. Please try again.'), sessionActive: false };
     }
 
     if (data?.user && data.user.identities && data.user.identities.length === 0) {
@@ -771,6 +878,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       }
       const profile = await get().ensureProfile(data.user.id, fullName);
       set({ user: data.user, profile, isLoading: false });
+      get().recordLoginTimestamp();
       syncUserData(data.user.id).catch(() => {});
       return { error: null, sessionActive: true };
     }
@@ -1141,78 +1249,98 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       return { error: new Error('Supabase is not configured yet.') };
     }
 
-    const { data, error } = await supabase.auth.verifyOtp({
-      email: email.trim(),
-      token: token.trim(),
-      type: 'signup',
-    });
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanToken = token.trim().replace(/[^0-9a-zA-Z]/g, '');
 
-    if (error) {
-      // Also try 'email' type if signup type failed
-      const retry = await supabase.auth.verifyOtp({
-        email: email.trim(),
-        token: token.trim(),
-        type: 'email',
-      });
-      if (retry.error) {
-        return { error: new Error(retry.error.message) };
-      }
-      if (retry.data?.user) {
-        const prevUser = get().user;
-        if (!prevUser || prevUser.id !== retry.data.user.id) {
-          resetUserStores();
-        }
-        const profile = await get().ensureProfile(
-          retry.data.user.id,
-          retry.data.user.user_metadata?.full_name || retry.data.user.user_metadata?.name
+    try {
+      let verifiedUser: any = null;
+      let lastError: any = null;
+
+      for (const otpType of ['email', 'signup', 'magiclink'] as const) {
+        const { data, error } = await withTimeout(
+          supabase.auth.verifyOtp({
+            email: cleanEmail,
+            token: cleanToken,
+            type: otpType,
+          }),
+          AUTH_ACTION_TIMEOUT_MS
         );
-        set({ user: retry.data.user, profile, isLoading: false });
-        syncUserData(retry.data.user.id).catch(() => {});
-        return { error: null };
+        if (!error && data?.user) {
+          verifiedUser = data.user;
+          lastError = null;
+          break;
+        }
+        lastError = error;
       }
-    }
 
-    if (data?.user) {
+      if (lastError || !verifiedUser) {
+        return { error: formatAuthEmailError(lastError, 'Invalid or expired verification code.') };
+      }
+
       const prevUser = get().user;
-      if (!prevUser || prevUser.id !== data.user.id) {
+      if (!prevUser || prevUser.id !== verifiedUser.id) {
         resetUserStores();
       }
       const profile = await get().ensureProfile(
-        data.user.id,
-        data.user.user_metadata?.full_name || data.user.user_metadata?.name
+        verifiedUser.id,
+        verifiedUser.user_metadata?.full_name || verifiedUser.user_metadata?.name
       );
-      set({ user: data.user, profile, isLoading: false });
-      syncUserData(data.user.id).catch(() => {});
-    }
+      set({ user: verifiedUser, profile, isLoading: false });
+      get().recordLoginTimestamp();
+      syncUserData(verifiedUser.id).catch(() => {});
 
-    return { error: null };
+      return { error: null };
+    } catch (e: any) {
+      return { error: formatAuthEmailError(e, 'Verification failed. Please try again.') };
+    }
   },
 
   resendVerification: async (email: string) => {
     if (!isSupabaseConfigured) {
       return { error: new Error('Supabase is not configured yet.') };
     }
-    const { error } = await supabase.auth.resend({
-      type: 'signup',
-      email: email.trim(),
-    });
-    return { error: error ? new Error(error.message) : null };
+    const cleanEmail = email.trim().toLowerCase();
+    try {
+      const { error } = await withTimeout(
+        supabase.auth.resend({
+          type: 'signup',
+          email: cleanEmail,
+          options: {
+            emailRedirectTo: getAuthRedirectUrl(),
+          },
+        }),
+        SMTP_REQUEST_TIMEOUT_MS
+      );
+      return { error: error ? formatAuthEmailError(error, 'Failed to resend verification email.') : null };
+    } catch (e: any) {
+      return { error: formatAuthEmailError(e, 'Failed to resend verification email. Please check your connection.') };
+    }
   },
 
   signInWithEmail: async (email: string) => {
     if (!isSupabaseConfigured) {
       return { error: new Error('Supabase is not configured yet.') };
     }
-    const { error } = await supabase.auth.signInWithOtp({
-      email: email.trim(),
-      options: {
-        shouldCreateUser: true,
-      },
-    });
-    return { error: error ? new Error(error.message) : null };
+    const cleanEmail = email.trim().toLowerCase();
+    try {
+      const { error } = await withTimeout(
+        supabase.auth.signInWithOtp({
+          email: cleanEmail,
+          options: {
+            shouldCreateUser: true,
+            emailRedirectTo: getAuthRedirectUrl(),
+          },
+        }),
+        SMTP_REQUEST_TIMEOUT_MS
+      );
+      return { error: error ? formatAuthEmailError(error, 'Failed to send login email.') : null };
+    } catch (e: any) {
+      return { error: formatAuthEmailError(e, 'Failed to send login email. Please check your connection.') };
+    }
   },
 
   signOut: async () => {
+    verifiedRecoveryAttempt = null;
     const currentUserId = get().user?.id;
     if (currentUserId && isSupabaseConfigured) {
       try {
@@ -1392,6 +1520,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
 useAuthStore.subscribe((next,previous)=>{
   if(next.user?.id===previous.user?.id)return;
+  for(const k of Object.keys(profileFetchTimestamps))delete profileFetchTimestamps[k];
+  for(const k of Object.keys(profileFetchInFlight))delete profileFetchInFlight[k];
   activateAccount(next.user?.id);
   try { require('../notifications/useNotificationStore').useNotificationStore.setState({notifications:[],unreadCount:0,activeToast:null}); } catch {}
   try { require('../settlements/useUpiPaymentStore').useUpiPaymentStore.setState({pendingPayment:null,showConfirmModal:false,isSubmitting:false}); } catch {}

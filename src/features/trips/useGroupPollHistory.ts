@@ -29,6 +29,7 @@ export function useGroupPollHistory(
   historyRef.current = history;
 
   const generation = useRef(0);
+  const lastRefreshAt = useRef(0);
   const focused = useRef(false);
   const channelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
 
@@ -42,20 +43,24 @@ export function useGroupPollHistory(
   );
 
   const commitHistory = useCallback((next: GroupPollHistoryPayload | undefined) => {
-    setHistory(prev => {
-      if (!next) return undefined;
-      if (
-        prev &&
-        prev.group === next.group &&
-        prev.viewer === next.viewer &&
-        prev.me === next.me &&
-        JSON.stringify(prev.items) === JSON.stringify(next.items)
-      ) {
-        return prev;
-      }
-      return next;
-    });
-    if (next?.group && next?.viewer) {
+    if (!next) {
+      historyRef.current = undefined;
+      setHistory(undefined);
+      return;
+    }
+    const prev = historyRef.current;
+    if (
+      prev &&
+      prev.group === next.group &&
+      prev.viewer === next.viewer &&
+      prev.me === next.me &&
+      JSON.stringify(prev.items) === JSON.stringify(next.items)
+    ) {
+      return;
+    }
+    historyRef.current = next;
+    setHistory(next);
+    if (next.group && next.viewer) {
       AppStorage.setItem(pollCacheKey(next.group), JSON.stringify(next)).catch(() => {});
     }
   }, []);
@@ -104,8 +109,11 @@ export function useGroupPollHistory(
     }
   }, [group]);
 
-  const refresh = useCallback(async () => {
+  const refreshInternal = useCallback(async (force = false) => {
     if (!current() || !group || !viewer) return;
+    const now = Date.now();
+    if (!force && now - lastRefreshAt.current < 5000) return;
+    lastRefreshAt.current = now;
     const version = ++generation.current;
     const { data, error } = await supabase.rpc('group_poll_history', { g: group });
     if (version !== generation.current || !current()) return;
@@ -154,36 +162,42 @@ export function useGroupPollHistory(
     setFailed(true);
   }, [current, group, viewer, ledgerType, commitHistory]);
 
+  const refresh = useCallback(() => refreshInternal(true), [refreshInternal]);
+
   useFocusEffect(
     useCallback(() => {
       if (!group || !viewer) return;
       focused.current = true;
-      void refresh();
+      void refreshInternal(false);
 
+      let hasSubscribedOnce = false;
       const ch = supabase
         .channel(`realtime:trip_polls:${group.toLowerCase()}`)
         .on('broadcast', { event: 'poll_updated' }, () => {
-          void refresh();
+          void refreshInternal(true);
         })
-        .subscribe();
+        .subscribe(status => {
+          if (status === 'SUBSCRIBED') {
+            if (hasSubscribedOnce) {
+              void refreshInternal(true);
+            }
+            hasSubscribedOnce = true;
+          }
+        });
       channelRef.current = ch;
 
-      const timer = setInterval(() => {
-        if (AppState.currentState === 'active') void refresh();
-      }, 20000);
       const sub = AppState.addEventListener('change', state => {
-        if (state === 'active') void refresh();
+        if (state === 'active') void refreshInternal(false);
       });
 
       return () => {
         focused.current = false;
         generation.current++;
-        clearInterval(timer);
         sub.remove();
         channelRef.current = null;
         supabase.removeChannel(ch);
       };
-    }, [group, viewer, refresh])
+    }, [group, viewer, refreshInternal])
   );
 
   const applyPlanResponse = useCallback(
@@ -233,7 +247,7 @@ export function useGroupPollHistory(
         if (snapshot && snapshot.group === group && snapshot.viewer === viewer) {
           commitHistory(snapshot);
         }
-        throw Error('Could not update poll');
+        throw new Error(error?.message || 'Could not update poll');
       }
 
       if (action === 'create' && data.trip) {

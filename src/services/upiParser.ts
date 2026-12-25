@@ -557,32 +557,136 @@ export function parseUpiReceipt(text: string): ParsedPayment {
   let receiverName: string | undefined;
   let receiverConfidence = 0;
 
-  // A. Standard UPI Payment Headers: "Paid to [Name]", "To: [Name]", "Transfer to [Name]"
-  const paymentToMatch = normalized.match(
-    /\b(?:Paid\s*to|Transfer\s*to|Payment\s*to|Sent\s*to|Paid\s*successfully\s*to|Paying\s*to|To)\b\s*[:\-]?\s*([A-Za-z0-9 .,&'()\-]{2,50})/i
-  );
-  if (paymentToMatch && paymentToMatch[1]) {
-    let candidate = paymentToMatch[1].split('\n')[0].trim();
+  const cleanReceiverCandidate = (rawCandidate: string): string | undefined => {
+    if (!rawCandidate) return undefined;
+    let candidate = rawCandidate.split('\n')[0].trim();
     candidate = candidate
+      .replace(/^(?:Banking\s*name|Registered\s*name|Payee|Merchant|Recipient)\s*[:\-]\s*/i, '')
       .replace(/\s+(?:Ref|UPI|Txn|Transaction|via|using|on|from|dated?|at|A\/c|Acc|INR|Rs|\₹)\b.*$/i, '')
+      .replace(/\s*[₹\u20B9$€£¥•·].*$/, '')
+      .replace(/\s+\d[\d,]*\.\d{2}\s*$/, '')
+      .replace(/[•\-_:;|]+$/, '')
       .trim();
+
     if (
-      candidate.length >= 2 &&
-      !candidate.includes('@') &&
-      !/^(upi|bank|completed|successful|rs|inr|account|payment|driver|merchant|cashier|user|self|total)/i.test(
+      candidate.length < 2 ||
+      candidate.includes('@') ||
+      /^[0-9₹$€£+\-.,\s/*#]+$/.test(candidate) ||
+      /^(?:\+?91[\s\-]?)?[6-9]\d{4}[\s\-]?\d{5}$/.test(candidate) ||
+      /^(?:\d{1,2}\s+)?(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/i.test(candidate) ||
+      /^(?:upi|bank|banking\s*name|completed|successful|rs|inr|account|a\/c|payment|driver|merchant|cashier|user|self|total|amount|status|from|date|time|ref|txn|utr|details?|receipt|summary|order|invoice|bill|unknown|you)\b/i.test(
+        candidate
+      ) ||
+      /^(?:pay|view|see|check|know|learn|earn|get|claim|avail|share|send|split|add|continue|proceed|save|download|open|close|cancel|retry|verify|confirm|complete|manage|use|enable|allow|follow|home|back|your|the|this|that|make|stay|help|report|block|protect|avoid|win|unlock|explore|activate|link|set|change|edit|select|choose)\b/i.test(
         candidate
       )
     ) {
-      // Normalize ALL-CAPS merchant names to Title Case (e.g. "CHAI POINT" -> "Chai Point")
-      if (candidate === candidate.toUpperCase() && candidate !== candidate.toLowerCase()) {
-        candidate = candidate
-          .toLowerCase()
-          .split(' ')
-          .map(w => w.charAt(0).toUpperCase() + w.slice(1))
-          .join(' ');
+      return undefined;
+    }
+
+    // Normalize ALL-CAPS merchant names to Title Case (e.g. "CHAI POINT" -> "Chai Point")
+    if (candidate === candidate.toUpperCase() && candidate !== candidate.toLowerCase()) {
+      candidate = candidate
+        .toLowerCase()
+        .split(/\s+/)
+        .map(w => (w ? w.charAt(0).toUpperCase() + w.slice(1) : ''))
+        .join(' ');
+    }
+    return candidate;
+  };
+
+  const extractAfterHeaderLine = (lineIdx: number, inlineTail: string): string | undefined => {
+    const direct = cleanReceiverCandidate(inlineTail);
+    if (direct) return direct;
+
+    // Allow empty tail or a single-character avatar initial (e.g. "R" before "RAMESH KUMAR")
+    const tailTrimmed = inlineTail.trim();
+    if (tailTrimmed.length > 1 && !/^[•·*>\-|]$/.test(tailTrimmed)) {
+      // Inline text had something substantial that wasn't a valid name (e.g. phone/VPA/amount);
+      // still check next line if inlineTail was just a phone/VPA? Only if inlineTail is phone/VPA.
+      if (!tailTrimmed.includes('@') && !/^(?:\+?91[\s\-]?)?[6-9]\d{4}[\s\-]?\d{5}$/.test(tailTrimmed)) {
+        return undefined;
       }
-      receiverName = candidate;
-      receiverConfidence = 0.96;
+    }
+
+    for (let offset = 1; offset <= 2; offset++) {
+      const nextLine = lines[lineIdx + offset];
+      if (!nextLine) break;
+      const trimmedNext = nextLine.trim();
+      // Skip 1-character avatar circle initials or standalone decorative bullets
+      if (/^[A-Za-z0-9•·*>\-|]{1}$/.test(trimmedNext)) {
+        continue;
+      }
+      const nextCandidate = cleanReceiverCandidate(trimmedNext);
+      if (nextCandidate) return nextCandidate;
+      break;
+    }
+    return undefined;
+  };
+
+  // A1. Highest Priority: Explicit "Paid to / Payment to / Transfer to / Sent to / Paying to"
+  const explicitPaidToRegex =
+    /(?:^|[\s|•\-])(?:Pa(?:id|yid|ld)\s*(?:successfully\s*)?to|Money\s*sent\s*to|Payment\s*to|Transfer(?:red)?\s*to|Sent\s*to|Paying\s*to|Pay\s*to)\b\s*[:\-]?\s*(.*)$/i;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(explicitPaidToRegex);
+    if (m) {
+      const found = extractAfterHeaderLine(i, m[1] || '');
+      if (found) {
+        receiverName = found;
+        receiverConfidence = 0.97;
+        break;
+      }
+    }
+  }
+
+  // A2. Secondary Priority: Line-start "To: [Name]", standalone "To" header, or "To [ProperName]"
+  // Never match mid-sentence lowercase "to" (like "Tap to view" or "Up to 100")
+  if (!receiverName) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const colonMatch = line.match(/(?:^|\s)To\s*[:\-]\s*(.+)$/i);
+      if (colonMatch) {
+        const found = extractAfterHeaderLine(i, colonMatch[1]);
+        if (found) {
+          receiverName = found;
+          receiverConfidence = 0.95;
+          break;
+        }
+      }
+      if (/^To\s*[:\-]?$/i.test(line)) {
+        const found = extractAfterHeaderLine(i, '');
+        if (found) {
+          receiverName = found;
+          receiverConfidence = 0.94;
+          break;
+        }
+      }
+      const lineStartToMatch = line.match(/^(?:To|TO)\s+([A-Z][A-Za-z0-9 .,&'()\-]{1,49})$/);
+      if (lineStartToMatch) {
+        const found = cleanReceiverCandidate(lineStartToMatch[1]);
+        if (found) {
+          receiverName = found;
+          receiverConfidence = 0.93;
+          break;
+        }
+      }
+    }
+  }
+
+  // A3. Banking / Payee / Merchant Name label (useful when "Paid to" only had a phone number)
+  if (!receiverName) {
+    const bankingLabelRegex =
+      /^(?:Banking\s*name|Registered\s*name|Merchant\s*(?:name)?|Payee\s*(?:name)?|Beneficiary\s*(?:name)?|Recipient\s*(?:name)?)\s*[:\-]?\s*(.*)$/i;
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(bankingLabelRegex);
+      if (m) {
+        const found = extractAfterHeaderLine(i, m[1] || '');
+        if (found) {
+          receiverName = found;
+          receiverConfidence = 0.92;
+          break;
+        }
+      }
     }
   }
 
@@ -613,10 +717,10 @@ export function parseUpiReceipt(text: string): ParsedPayment {
         const clean = line.replace(/^(?:to|paid to|transfer to|payment to)\s*[:\-]?\s*/i, '').trim();
         if (
           clean.length >= 2 &&
-          !/^(from|date|upi|ref|txn|payment|super|google|phonepe|paytm|bhim|cred|completed|status|paid)/i.test(clean) &&
+          !/^(from|date|upi|ref|txn|payment|super|google|phonepe|paytm|bhim|cred|completed|status|paid|to|banking\s*name|pay\s*to)/i.test(clean) &&
           !/^[0-9₹?*>\$]/.test(clean)
         ) {
-          receiverName = clean;
+          receiverName = cleanReceiverCandidate(clean) || clean;
           receiverConfidence = 0.90;
           break;
         }
@@ -631,7 +735,10 @@ export function parseUpiReceipt(text: string): ParsedPayment {
       if (
         candidate.length >= 3 &&
         candidate.length <= 40 &&
-        !/^(tax|invoice|bill|receipt|date|time|table|order|gst|fssai|phone|tel|welcome|customer|cashier|item|qty|rate|amount|total|token|token\s*no)/i.test(
+        !/^(tax|invoice|bill|receipt|date|time|table|order|gst|fssai|phone|tel|welcome|customer|cashier|item|qty|rate|amount|total|token|token\s*no|transaction|payment|completed|successful|money\s*sent|paid|tap\s*to|click\s*to|scan\s*to|how\s*to|up\s*to|back\s*to|link\s*to|go\s*to|need\s*help|powered\s*by|secured\s*by)/i.test(
+          candidate
+        ) &&
+        !/\bto\s+(?:pay|view|see|check|know|learn|earn|get|claim|avail|share|send|split|add|continue|proceed|save|download|open|verify|confirm|complete|home|bank)\b/i.test(
           candidate
         ) &&
         !candidate.includes('@') &&

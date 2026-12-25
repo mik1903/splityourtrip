@@ -35,7 +35,7 @@ export default function AddExpenseScreen() {
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
   const { user, profile } = useAuthStore();
-  const { trips, createTrip, findOrCreateFriendSplitTrip, isLoading: tripsLoading, fetchTrips, initTrips } = useTripStore();
+  const { trips, createTrip, findOrCreateFriendSplitTrip, getOrCreatePersonalTrip, isLoading: tripsLoading, fetchTrips, initTrips } = useTripStore();
   const { contacts, deviceContacts, hasPermission, isLoading: contactsLoading, initContacts, addManualFriend } = useContactsStore();
 
   const {
@@ -202,6 +202,27 @@ export default function AddExpenseScreen() {
     () => filteredContacts.slice(0, friendsVisibleCount),
     [filteredContacts, friendsVisibleCount]
   );
+
+  // Select Personal (You) Expense Handler
+  const handleSelectPersonal = async () => {
+    if (isProcessing) return;
+    setIsProcessing(true);
+    setSelectedItemId('__personal__');
+    try {
+      const personalTrip = await getOrCreatePersonalTrip();
+      if (personalTrip) {
+        router.push({
+          pathname: '/trip/[id]/add',
+          params: { id: personalTrip.id, ...prefillParams },
+        });
+      }
+    } catch (e: any) {
+      Alert.alert('Error', e?.message || 'Could not open personal expense.');
+    } finally {
+      setIsProcessing(false);
+      setSelectedItemId(null);
+    }
+  };
 
   // Select Trip Handler
   const handleSelectTrip = (id: string) => {
@@ -399,6 +420,45 @@ export default function AddExpenseScreen() {
           </Text>
         </View>
       )}
+
+      {/* Personal Expense (You) Always on Top */}
+      <View style={{ paddingHorizontal: 16, paddingTop: 12, paddingBottom: 4 }}>
+        <TouchableOpacity
+          style={[
+            styles.actionBanner,
+            {
+              marginBottom: 0,
+              backgroundColor: isDark ? 'rgba(232, 236, 242, 0.08)' : '#F8FAFC',
+              borderColor: colors.primary,
+            },
+          ]}
+          onPress={handleSelectPersonal}
+          activeOpacity={0.8}
+          disabled={Boolean(selectedItemId)}
+        >
+          <View style={[styles.bannerIcon, { backgroundColor: colors.primaryLight }]}>
+            <Ionicons name="person" size={19} color={colors.primary} />
+          </View>
+          <View style={{ flex: 1, marginLeft: 12 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <Text style={[styles.bannerTitle, { color: colors.text }]}>
+                Personal Expense (You)
+              </Text>
+              <View style={{ backgroundColor: colors.primaryLight, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 }}>
+                <Text style={{ fontSize: 10, fontWeight: '700', color: colors.primary }}>PRIVATE</Text>
+              </View>
+            </View>
+            <Text style={[styles.bannerSub, { color: colors.textSecondary }]}>
+              Log an expense just for yourself (not split)
+            </Text>
+          </View>
+          {selectedItemId === '__personal__' ? (
+            <ActivityIndicator size="small" color={colors.primary} />
+          ) : (
+            <Ionicons name="chevron-forward" size={18} color={colors.primary} />
+          )}
+        </TouchableOpacity>
+      </View>
 
       {/* Mode Switcher Tabs */}
       <View style={[styles.tabsRow, { backgroundColor: colors.card, borderBottomColor: colors.border }]}>

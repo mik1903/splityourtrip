@@ -1,7 +1,6 @@
 import PrivateImage from '../../src/components/PrivateImage';
 import { tripLinkPath } from '../../src/services/tripLinks';
-import {InboxProvider,useInboxData} from '../../src/features/requests/useInbox';
-import {requestApi} from '../../src/features/requests/api';
+import { useRequestStore } from '../../src/features/requests/useRequestStore';
 import React, { useState, useEffect } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, Image, Linking } from 'react-native';
 import { Tabs, useRouter, useGlobalSearchParams, useSegments } from 'expo-router';
@@ -33,13 +32,24 @@ export default function TabLayout() {
 }
 
 function AccountTabs({viewer}:{viewer:string}) {
-  const api=React.useMemo(()=>requestApi(viewer),[viewer]);
-  const inbox=useInboxData(viewer,api);
-  useEffect(()=>{
-    return useTripStore.subscribe((state,prev)=>{
-      if(state.tripDetailsRevision!==prev.tripDetailsRevision)inbox.invalidate();
+  const requestCount = useRequestStore(s => s.count);
+  useEffect(() => {
+    if (!viewer) {
+      useRequestStore.getState().clearRequestStore();
+      return;
+    }
+    void useRequestStore.getState().initRequests(viewer);
+    const unsubRealtime = useRequestStore.getState().subscribeRequestsRealtime(viewer);
+    const unsubTripRev = useTripStore.subscribe((state, prev) => {
+      if (state.tripDetailsRevision !== prev.tripDetailsRevision) {
+        useRequestStore.getState().invalidateRequests(viewer);
+      }
     });
-  },[inbox.invalidate]);
+    return () => {
+      unsubRealtime();
+      unsubTripRev();
+    };
+  }, [viewer]);
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
@@ -216,7 +226,6 @@ function AccountTabs({viewer}:{viewer:string}) {
 
   return (
     <>
-      <InboxProvider value={inbox}>
       <Tabs
         screenOptions={{
           tabBarActiveTintColor: colors.primary,
@@ -273,10 +282,10 @@ function AccountTabs({viewer}:{viewer:string}) {
           tabBarIcon:({color,size,focused})=>(
             <View>
               <Ionicons name={focused?'file-tray':'file-tray-outline'} size={size} color={color}/>
-              {inbox.count>0 && <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72}
+              {requestCount>0 && <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72}
                 style={{position:'absolute',top:-5,right:-10,backgroundColor:colors.secondary,color:'white',
                   fontSize:scaleFont(10),minWidth:17,textAlign:'center',lineHeight:17,borderRadius:9,
-                  overflow:'hidden',paddingHorizontal:3,fontWeight:'700'}}>{inbox.count>99?'99+':inbox.count}</Text>}
+                  overflow:'hidden',paddingHorizontal:3,fontWeight:'700'}}>{requestCount>99?'99+':requestCount}</Text>}
             </View>
           )
         }}/>
@@ -376,7 +385,6 @@ function AccountTabs({viewer}:{viewer:string}) {
           }}
         />
       </Tabs>
-      </InboxProvider>
 
       {/* Sidebar Drawer (slides from right, animated X inside modal overlay) */}
       <SidebarDrawer

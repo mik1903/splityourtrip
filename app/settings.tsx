@@ -61,6 +61,7 @@ export default function SettingsScreen() {
   const {
     isChecking: isCheckingUpdates,
     isUpdateAvailable,
+    isUpdateDownloaded,
     updateInfo,
     checkUpdates,
     promptUpdate,
@@ -68,7 +69,7 @@ export default function SettingsScreen() {
 
   const handleManualCheckUpdates = async () => {
     const res = await checkUpdates(true, false);
-    if (res?.isUpdateAvailable) {
+    if (res?.isUpdateAvailable || res?.isUpdateDownloaded) {
       promptUpdate(false);
     } else {
       Alert.alert(
@@ -594,8 +595,12 @@ export default function SettingsScreen() {
             <View>
               <Text style={[styles.settingTitle, { color: colors.text }]}>App Version & Updates</Text>
               <Text style={[styles.settingSub, { color: colors.textSecondary }]}>
-                {isUpdateAvailable
-                  ? `New v${updateInfo?.latestVersion || ''} available on Store!`
+                {isUpdateDownloaded
+                  ? 'Update downloaded — tap to restart & install'
+                  : isUpdateAvailable
+                  ? updateInfo?.source === 'google_play' && updateInfo.latestBuildNumber
+                    ? `Google Play update available (build ${updateInfo.latestBuildNumber})`
+                    : `New v${updateInfo?.latestVersion || ''} available on Store!`
                   : 'Tap to check for store updates'}
               </Text>
             </View>
@@ -603,7 +608,7 @@ export default function SettingsScreen() {
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
             {isCheckingUpdates ? (
               <ActivityIndicator size="small" color={colors.primary} />
-            ) : isUpdateAvailable ? (
+            ) : isUpdateAvailable || isUpdateDownloaded ? (
               <View
                 style={{
                   flexDirection: 'row',
@@ -616,7 +621,9 @@ export default function SettingsScreen() {
                 }}
               >
                 <Ionicons name="rocket-outline" size={13} color={colors.success} />
-                <Text style={{ color: colors.success, fontSize: 12, fontWeight: '700' }}>Update</Text>
+                <Text style={{ color: colors.success, fontSize: 12, fontWeight: '700' }}>
+                  {isUpdateDownloaded ? 'Restart' : 'Update'}
+                </Text>
               </View>
             ) : (
               <Text style={[styles.versionTag, { color: colors.textMuted }]}>

@@ -20,7 +20,7 @@ import { DraggableBottomSheet } from './DraggableBottomSheet';
 import { formatCurrencyAmount } from '../services/currency';
 
 export interface SelectedEntity {
-  type: 'friend' | 'trip';
+  type: 'personal' | 'friend' | 'trip';
   id: string;
   name: string;
   friend?: FriendContact;
@@ -64,6 +64,15 @@ export function ChangeEntityModal({
     if (!q) return groupTrips;
     return groupTrips.filter(t => t.name.toLowerCase().includes(q));
   }, [trips, searchQuery]);
+
+  const handleSelectPersonal = () => {
+    onSelectEntity({
+      type: 'personal',
+      id: '__personal__',
+      name: 'Personal (You)',
+    });
+    onClose();
+  };
 
   const handleSelectFriend = (friend: FriendContact) => {
     onSelectEntity({
@@ -113,6 +122,33 @@ export function ChangeEntityModal({
             <Ionicons name="close" size={20} color={colors.textSecondary} />
           </TouchableOpacity>
         </View>
+
+        {/* Pinned Top Option: Personal Expense (You) */}
+        <TouchableOpacity
+          style={[
+            styles.itemCard,
+            {
+              backgroundColor: isDark ? 'rgba(232, 236, 242, 0.08)' : '#F8FAFC',
+              borderColor: colors.primary,
+              marginBottom: 12,
+            },
+          ]}
+          onPress={handleSelectPersonal}
+          activeOpacity={0.75}
+        >
+          <View style={[styles.avatarBox, { backgroundColor: colors.primaryLight }]}>
+            <Ionicons name="person" size={18} color={colors.primary} />
+          </View>
+          <View style={{ flex: 1, marginLeft: 12 }}>
+            <Text style={[styles.itemName, { color: colors.text }]} numberOfLines={1}>
+              Personal Expense (You)
+            </Text>
+            <Text style={[styles.itemDetail, { color: colors.textSecondary }]} numberOfLines={1}>
+              Only you · Private personal expense
+            </Text>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={colors.primary} />
+        </TouchableOpacity>
 
         {/* Tab Switcher */}
         <View style={[styles.tabBar, { backgroundColor: isDark ? '#1E293B' : '#F1F5F9' }]}>

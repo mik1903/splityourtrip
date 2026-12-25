@@ -12,7 +12,7 @@ import { useContactsStore } from '../src/features/contacts/useContactsStore';
 import CircularThemeTransition from '../src/components/CircularThemeTransition';
 import { useUpdateStore } from '../src/features/updates/useUpdateStore';
 import { subscribeToSharedData } from '../src/services/receiptOcr';
-import { Animated, Easing, Platform, StatusBar, StyleSheet, View, Text, TextInput, LogBox, useWindowDimensions } from 'react-native';
+import { Animated, AppState, Easing, Platform, StatusBar, StyleSheet, View, Text, TextInput, LogBox, useWindowDimensions } from 'react-native';
 import * as Linking from 'expo-linking';
 import UpiConfirmModal from '../src/components/UpiConfirmModal';
 import { useUpiPaymentStore } from '../src/features/settlements/useUpiPaymentStore';
@@ -74,6 +74,11 @@ export default function RootLayout() {
     useUpiPaymentStore.getState().initUpiListener();
     const unsubscribeUpdate = useUpdateStore.getState().initUpdateListener();
     useUpdateStore.getState().checkUpdates().catch(() => {});
+    const appStateSub = AppState.addEventListener('change', nextState => {
+      if (nextState === 'active') {
+        useUpdateStore.getState().checkPendingPlayUpdate().catch(() => {});
+      }
+    });
 
     // Global listener for deep links (e.g. splityourtrip://join/CODE, splityourtrip://trip/ID, OAuth)
     const handleDeepLink = async (event: { url: string }) => {
@@ -208,6 +213,7 @@ export default function RootLayout() {
       unsubscribeShared();
       notificationSub?.remove();
       unsubscribeUpdate();
+      appStateSub.remove();
     };
   }, []);
 

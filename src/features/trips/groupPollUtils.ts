@@ -9,6 +9,7 @@ export type ChatPoll = {
   multiple: boolean;
   attendance: boolean;
   converted: boolean;
+  closed?: boolean;
   votes: Record<string, number[]>;
 };
 
@@ -82,6 +83,7 @@ export function planToChatPolls(
       multiple: false,
       attendance: true,
       converted: Boolean(raw.converted ?? prev?.converted),
+      closed: Boolean(raw.closed ?? prev?.closed),
       votes,
     });
   }
@@ -115,6 +117,7 @@ export function planToChatPolls(
       multiple: Boolean(raw.multiple),
       attendance: false,
       converted: false,
+      closed: Boolean(raw.closed ?? prev?.closed),
       votes,
     });
   }
@@ -139,13 +142,17 @@ export function applyOptimisticPollVote(
   action: string,
   params: Record<string, unknown>
 ): ChatPoll[] {
-  if (!me || typeof params.poll !== 'string') return items;
+  if (typeof params.poll !== 'string') return items;
   const pollId = params.poll;
+
+  if (action === 'delete_poll') {
+    return items.filter(poll => poll.id !== pollId);
+  }
 
   return items.map(poll => {
     if (poll.id !== pollId) return poll;
 
-    if (action === 'vote' && poll.attendance) {
+    if (action === 'vote' && poll.attendance && me) {
       return {
         ...poll,
         votes: {
@@ -155,7 +162,7 @@ export function applyOptimisticPollVote(
       };
     }
 
-    if (action === 'pick' && !poll.attendance) {
+    if (action === 'pick' && !poll.attendance && me) {
       const selected = Array.isArray(params.selected)
         ? params.selected.filter((v): v is number => typeof v === 'number')
         : [];
@@ -171,6 +178,67 @@ export function applyOptimisticPollVote(
       };
     }
 
+    if (action === 'clear_vote' && me) {
+      const nextVotes = { ...poll.votes };
+      delete nextVotes[me];
+      return {
+        ...poll,
+        votes: nextVotes,
+      };
+    }
+
+    if (action === 'close_poll') {
+      return { ...poll, closed: true };
+    }
+
+    if (action === 'reopen_poll') {
+      return { ...poll, closed: false };
+    }
+
+    if (action === 'edit_poll') {
+      const nextQuestion =
+        typeof params.title === 'string' && params.title.trim()
+          ? params.title.trim()
+          : poll.question;
+      if (poll.attendance) {
+        return { ...poll, question: nextQuestion };
+      }
+
+      const nextOptions = Array.isArray(params.labels)
+        ? params.labels.map(v => String(v).trim()).filter(Boolean)
+        : poll.options;
+      const nextMultiple =
+        typeof params.multi === 'boolean' ? params.multi : poll.multiple;
+      const sourceMap = Array.isArray(params.selected)
+        ? params.selected.filter((v): v is number => typeof v === 'number')
+        : null;
+
+      const nextVotes: Record<string, number[]> = {};
+      for (const [memberId, picks] of Object.entries(poll.votes)) {
+        let mapped = sourceMap
+          ? sourceMap
+              .map((oldIdx, newIdx) =>
+                oldIdx >= 0 && picks.includes(oldIdx) ? newIdx : -1
+              )
+              .filter(idx => idx >= 0)
+          : picks.filter(idx => idx >= 0 && idx < nextOptions.length);
+        if (!nextMultiple && mapped.length > 1) {
+          mapped = mapped.slice(0, 1);
+        }
+        if (mapped.length > 0) {
+          nextVotes[memberId] = mapped;
+        }
+      }
+
+      return {
+        ...poll,
+        question: nextQuestion,
+        options: nextOptions,
+        multiple: nextMultiple,
+        votes: nextVotes,
+      };
+    }
+
     if (action === 'create' && poll.attendance) {
       return {
         ...poll,
@@ -180,6 +248,18 @@ export function applyOptimisticPollVote(
 
     return poll;
   });
+}
+
+export function formatPollShareText(poll: ChatPoll): string {
+  const voters = Object.keys(poll.votes).filter(
+    id => Array.isArray(poll.votes[id]) && poll.votes[id].length > 0
+  );
+  const lines = poll.options.map((opt, idx) => {
+    const count = voters.filter(id => poll.votes[id].includes(idx)).length;
+    return `• ${opt} (${count})`;
+  });
+  const status = poll.converted ? 'Trip created' : poll.closed ? 'Closed' : 'Open';
+  return `Poll: ${poll.question}\n${lines.join('\n')}\n(${voters.length} ${voters.length === 1 ? 'vote' : 'votes'} · ${status})`;
 }
 
 export function pollsToTripMessages(groupId: string, items: ChatPoll[]): TripMessage[] {

@@ -20,6 +20,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useAuthStore } from '../../src/features/auth/useAuthStore';
 import { useTripStore } from '../../src/features/trips/useTripStore';
 import { useTheme } from '../../src/theme/useThemeStore';
+import { useResponsive } from '../../src/theme/responsive';
 import { SUPPORTED_CURRENCIES, CurrencyItem } from '../../src/services/currency';
 import { AppLogo } from '../../src/components/AppLogo';
 import { LinearGradient } from '../../src/components/common/LinearGradient';
@@ -29,12 +30,15 @@ export default function LoginScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
+  const { isSmall, scaleFont: sf } = useResponsive();
   const {
     user,
     signInWithPassword,
     signUpWithPassword,
     signInWithGoogle,
+    signInWithEmail,
     verifyOtp,
+    resendVerification,
     sendPasswordResetEmail,
     resetPasswordWithOtp,
   } = useAuthStore();
@@ -51,6 +55,7 @@ export default function LoginScreen() {
   }, [user, forgotModalVisible, pendingNavigation]);
 
   const [activeTab, setActiveTab] = useState<'signin' | 'signup'>('signin');
+  const [signInMethod, setSignInMethod] = useState<'password' | 'otp'>('password');
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -63,11 +68,14 @@ export default function LoginScreen() {
 
   // OTP Verification state
   const [awaitingOtp, setAwaitingOtp] = useState(false);
+  const [otpMode, setOtpMode] = useState<'signup' | 'email_login'>('signup');
   const [otpToken, setOtpToken] = useState('');
+  const [otpResendCooldown, setOtpResendCooldown] = useState(0);
 
   // Forgot Password modal state
   const [forgotStep, setForgotStep] = useState<'request' | 'verify'>('request');
   const [forgotEmail, setForgotEmail] = useState('');
+  const [lastForgotEmailSent, setLastForgotEmailSent] = useState('');
   const [forgotOtp, setForgotOtp] = useState('');
   const [forgotNewPassword, setForgotNewPassword] = useState('');
   const [forgotConfirmPassword, setForgotConfirmPassword] = useState('');
@@ -83,6 +91,12 @@ export default function LoginScreen() {
     return () => clearTimeout(timer);
   }, [resendCooldown]);
 
+  useEffect(() => {
+    if (otpResendCooldown <= 0) return;
+    const timer = setTimeout(() => setOtpResendCooldown((prev) => prev - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [otpResendCooldown]);
+
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -94,6 +108,27 @@ export default function LoginScreen() {
       setErrorMsg('Please enter a valid email address');
       return;
     }
+
+    if (signInMethod === 'otp') {
+      setErrorMsg(null);
+      setInfoMsg(null);
+      setLoading(true);
+      const { error } = await signInWithEmail(cleanEmail);
+      setLoading(false);
+
+      if (error) {
+        setErrorMsg(error.message);
+        return;
+      }
+
+      setOtpMode('email_login');
+      setOtpToken('');
+      setOtpResendCooldown(60);
+      setAwaitingOtp(true);
+      setInfoMsg(`We sent a 6-digit login code to ${cleanEmail}. Check your inbox or spam folder.`);
+      return;
+    }
+
     if (!password || password.length < 6) {
       setErrorMsg('Password must be at least 6 characters');
       return;
@@ -104,18 +139,30 @@ export default function LoginScreen() {
     setLoading(true);
 
     const { error } = await signInWithPassword(cleanEmail, password);
-    setLoading(false);
 
     if (error) {
       if (error.message.toLowerCase().includes('not confirmed')) {
-        setErrorMsg('Email not confirmed. Enter the 6-digit confirmation code below:');
+        const resendRes = await resendVerification(cleanEmail);
+        setLoading(false);
+        setOtpMode('signup');
+        setOtpToken('');
         setAwaitingOtp(true);
+        if (resendRes.error) {
+          setErrorMsg('Email not confirmed yet. Enter your confirmation code or resend below.');
+          setInfoMsg(resendRes.error.message);
+        } else {
+          setOtpResendCooldown(60);
+          setErrorMsg(null);
+          setInfoMsg(`Email not confirmed yet. We sent a fresh 6-digit confirmation code to ${cleanEmail}.`);
+        }
       } else {
+        setLoading(false);
         setErrorMsg(error.message);
       }
       return;
     }
 
+    setLoading(false);
     // Success: Immediate transition to main app (background sync loads data)
     router.replace('/(tabs)');
   };
@@ -124,6 +171,10 @@ export default function LoginScreen() {
     const clean = forgotEmail.trim().toLowerCase();
     if (!clean || !clean.includes('@')) {
       setForgotError('Please enter a valid email address');
+      return;
+    }
+    if (resendCooldown > 0 && lastForgotEmailSent === clean) {
+      setForgotError(`Please wait ${resendCooldown}s before requesting another code for ${clean}.`);
       return;
     }
     setForgotError(null);
@@ -138,6 +189,7 @@ export default function LoginScreen() {
       return;
     }
 
+    setLastForgotEmailSent(clean);
     setForgotStep('verify');
     setForgotOtp('');
     setResendCooldown(60);
@@ -173,14 +225,12 @@ export default function LoginScreen() {
     }
 
     Keyboard.dismiss();
-    setPendingNavigation(true);
+    setPendingNavigation(false);
     setForgotModalVisible(false);
 
-    if (Platform.OS !== 'ios') {
-      setTimeout(() => {
-        router.replace('/(tabs)');
-      }, 300);
-    }
+    setTimeout(() => {
+      router.replace('/(tabs)');
+    }, Platform.OS === 'ios' ? 250 : 150);
   };
 
   const handleSignUp = async () => {
@@ -204,7 +254,7 @@ export default function LoginScreen() {
     const fullPhone = phoneNumber.trim() ? `${selectedCurrency.dialCode} ${phoneNumber.trim()}` : '';
 
     const { error, sessionActive } = await signUpWithPassword(
-      email.trim(),
+      email.trim().toLowerCase(),
       password,
       fullName.trim(),
       fullPhone,
@@ -230,8 +280,11 @@ export default function LoginScreen() {
       router.replace('/(tabs)');
     } else {
       // Email confirmation code was dispatched
+      setOtpMode('signup');
+      setOtpToken('');
+      setOtpResendCooldown(60);
       setAwaitingOtp(true);
-      setInfoMsg(`We sent a 6-digit verification code to ${email.trim()}. Enter it below to activate your account.`);
+      setInfoMsg(`We sent a 6-digit verification code to ${email.trim().toLowerCase()}. Enter it below to activate your account.`);
     }
   };
 
@@ -310,6 +363,10 @@ export default function LoginScreen() {
         contentContainerStyle={[
           styles.scrollContent,
           {
+            maxWidth: 560,
+            width: '100%',
+            alignSelf: 'center',
+            paddingHorizontal: isSmall ? 16 : 24,
             paddingTop: Math.max(insets.top, Platform.OS === 'android' ? (StatusBar.currentHeight || 24) : 44) + 16,
             paddingBottom: Math.max(insets.bottom, 24) + 140,
           },
@@ -353,12 +410,21 @@ export default function LoginScreen() {
                   <Ionicons name="arrow-back" size={20} color={colors.text} />
                   <Text style={[styles.backBtnText, { color: colors.text }]}>Back</Text>
                 </TouchableOpacity>
-                <Text style={[styles.cardTitle, { color: colors.text }]}>Verify Your Email</Text>
+                <Text style={[styles.cardTitle, { color: colors.text }]}>
+                  {otpMode === 'email_login' ? 'Enter Login Code' : 'Verify Your Email'}
+                </Text>
               </View>
 
               <Text style={[styles.cardDesc, { color: colors.textSecondary }]}>
-                {infoMsg || `Enter the 6-digit verification code sent to ${email}`}
+                {infoMsg || `Enter the 6-digit verification code sent to ${email.trim().toLowerCase()}`}
               </Text>
+
+              {infoMsg && (
+                <View style={[styles.infoBanner, { backgroundColor: colors.primaryLight }]}>
+                  <Ionicons name="mail-outline" size={18} color={colors.primary} />
+                  <Text style={[styles.infoText, { color: colors.primaryDark }]}>{infoMsg}</Text>
+                </View>
+              )}
 
               {errorMsg && (
                 <View style={[styles.errorBanner, { backgroundColor: colors.dangerBg }]}>
@@ -368,7 +434,9 @@ export default function LoginScreen() {
               )}
 
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                <Text style={[styles.label, { color: colors.text, marginBottom: 0 }]}>Confirmation Code (OTP)</Text>
+                <Text style={[styles.label, { color: colors.text, marginBottom: 0 }]}>
+                  {otpMode === 'email_login' ? 'Email Login Code (OTP)' : 'Confirmation Code (OTP)'}
+                </Text>
                 <Text style={{ fontSize: 12, color: colors.textMuted }}>6 to 10 digits</Text>
               </View>
               <TextInput
@@ -387,7 +455,7 @@ export default function LoginScreen() {
                 keyboardType="number-pad"
                 maxLength={10}
                 value={otpToken}
-                onChangeText={setOtpToken}
+                onChangeText={(val) => setOtpToken(val.replace(/[^0-9a-zA-Z]/g, ''))}
                 autoFocus
               />
 
@@ -409,38 +477,48 @@ export default function LoginScreen() {
 
               <View style={styles.otpAuxActions}>
                 <TouchableOpacity
-                  style={styles.resendBtn}
+                  style={[styles.resendBtn, otpResendCooldown > 0 && { opacity: 0.6 }]}
                   onPress={async () => {
+                    const clean = email.trim().toLowerCase();
                     setLoading(true);
                     setErrorMsg(null);
-                    const { resendVerification } = useAuthStore.getState();
-                    const res = await resendVerification(email);
+                    const res =
+                      otpMode === 'email_login'
+                        ? await signInWithEmail(clean)
+                        : await resendVerification(clean);
                     setLoading(false);
                     if (res.error) {
                       setErrorMsg(res.error.message);
                     } else {
-                      setInfoMsg(`A fresh verification email was sent to ${email}.`);
+                      setOtpResendCooldown(60);
+                      setInfoMsg(`A fresh verification email was sent to ${clean}.`);
                     }
                   }}
-                  disabled={loading}
+                  disabled={loading || otpResendCooldown > 0}
                 >
-                  <Text style={[styles.resendBtnText, { color: colors.primary }]}>
-                    🔄 Resend Confirmation Email
+                  <Text style={[styles.resendBtnText, { color: otpResendCooldown > 0 ? colors.textMuted : colors.primary }]}>
+                    {otpResendCooldown > 0
+                      ? `⏳ Resend Email (${otpResendCooldown}s)`
+                      : otpMode === 'email_login'
+                        ? '🔄 Resend Login Code'
+                        : '🔄 Resend Confirmation Email'}
                   </Text>
                 </TouchableOpacity>
 
-                <TouchableOpacity
-                  style={styles.linkVerifiedBtn}
-                  onPress={async () => {
-                    setActiveTab('signin');
-                    setAwaitingOtp(false);
-                    setInfoMsg('Email confirmed! Enter your password to sign in.');
-                  }}
-                >
-                  <Text style={[styles.linkVerifiedText, { color: colors.textSecondary }]}>
-                    Already clicked the link? Sign in here
-                  </Text>
-                </TouchableOpacity>
+                {otpMode === 'signup' && (
+                  <TouchableOpacity
+                    style={styles.linkVerifiedBtn}
+                    onPress={async () => {
+                      setActiveTab('signin');
+                      setAwaitingOtp(false);
+                      setInfoMsg('Email confirmed! Enter your password to sign in.');
+                    }}
+                  >
+                    <Text style={[styles.linkVerifiedText, { color: colors.textSecondary }]}>
+                      Already clicked the link? Sign in here
+                    </Text>
+                  </TouchableOpacity>
+                )}
               </View>
             </View>
           ) : (
@@ -638,44 +716,60 @@ export default function LoginScreen() {
                 />
               </View>
 
-              <Text style={[styles.label, { color: colors.text }]}>Password</Text>
-              <View
-                style={[
-                  styles.inputContainer,
-                  {
-                    backgroundColor: colors.inputBackground,
-                    borderColor: colors.border,
-                  },
-                ]}
-              >
-                <Ionicons
-                  name="lock-closed-outline"
-                  size={18}
-                  color={colors.textMuted}
-                  style={styles.inputIcon}
-                />
-                <TextInput
-                  style={[styles.textInput, { color: colors.text }]}
-                  placeholder="Min 6 characters"
-                  placeholderTextColor={colors.textMuted}
-                  secureTextEntry={!showPassword}
-                  value={password}
-                  onChangeText={setPassword}
-                />
-                <TouchableOpacity
-                  onPress={() => setShowPassword(!showPassword)}
-                  style={styles.eyeBtn}
-                >
-                  <Ionicons
-                    name={showPassword ? 'eye-off-outline' : 'eye-outline'}
-                    size={20}
-                    color={colors.textMuted}
-                  />
-                </TouchableOpacity>
-              </View>
+              {(activeTab === 'signup' || signInMethod === 'password') && (
+                <>
+                  <Text style={[styles.label, { color: colors.text }]}>Password</Text>
+                  <View
+                    style={[
+                      styles.inputContainer,
+                      {
+                        backgroundColor: colors.inputBackground,
+                        borderColor: colors.border,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name="lock-closed-outline"
+                      size={18}
+                      color={colors.textMuted}
+                      style={styles.inputIcon}
+                    />
+                    <TextInput
+                      style={[styles.textInput, { color: colors.text }]}
+                      placeholder="Min 6 characters"
+                      placeholderTextColor={colors.textMuted}
+                      secureTextEntry={!showPassword}
+                      value={password}
+                      onChangeText={setPassword}
+                    />
+                    <TouchableOpacity
+                      onPress={() => setShowPassword(!showPassword)}
+                      style={styles.eyeBtn}
+                    >
+                      <Ionicons
+                        name={showPassword ? 'eye-off-outline' : 'eye-outline'}
+                        size={20}
+                        color={colors.textMuted}
+                      />
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
 
               {activeTab === 'signin' && (
-                <View style={styles.forgotPasswordRow}>
+                <View style={[styles.forgotPasswordRow, { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginTop: 10, marginBottom: 4 }]}>
+                  <TouchableOpacity
+                    onPress={() => {
+                      setErrorMsg(null);
+                      setInfoMsg(null);
+                      setSignInMethod(prev => (prev === 'password' ? 'otp' : 'password'));
+                    }}
+                  >
+                    <Text style={[styles.forgotPasswordText, { color: colors.textSecondary, fontSize: sf(13) }]}>
+                      {signInMethod === 'password' ? 'Use Email Code instead' : 'Use Password instead'}
+                    </Text>
+                  </TouchableOpacity>
+
                   <TouchableOpacity
                     onPress={() => {
                       setForgotEmail(email.trim().toLowerCase());
@@ -688,7 +782,7 @@ export default function LoginScreen() {
                       setForgotModalVisible(true);
                     }}
                   >
-                    <Text style={[styles.forgotPasswordText, { color: colors.primary }]}>
+                    <Text style={[styles.forgotPasswordText, { color: colors.primary, fontSize: sf(13) }]}>
                       Forgot Password?
                     </Text>
                   </TouchableOpacity>
@@ -714,7 +808,11 @@ export default function LoginScreen() {
                     <ActivityIndicator color={colors.textOnSilver || '#B5504F'} />
                   ) : (
                     <Text style={[styles.primaryBtnText, { color: colors.textOnSilver || '#B5504F' }]}>
-                      {activeTab === 'signin' ? 'Sign In' : 'Create Account'}
+                      {activeTab === 'signin'
+                        ? signInMethod === 'otp'
+                          ? 'Send Login Code'
+                          : 'Sign In'
+                        : 'Create Account'}
                     </Text>
                   )}
                 </LinearGradient>
@@ -769,7 +867,7 @@ export default function LoginScreen() {
           setCurrencySearch('');
         }}
         maxHeight="80%"
-        sheetStyle={{ padding: 20 }}
+        sheetStyle={{ maxWidth: 640, alignSelf: 'center', width: '100%', padding: 20 }}
       >
             <View style={styles.modalHeaderRow}>
               <Text style={[styles.modalTitle, { color: colors.text }]}>
@@ -853,6 +951,9 @@ export default function LoginScreen() {
         }}
         maxHeight="85%"
         sheetStyle={{
+          maxWidth: 640,
+          alignSelf: 'center',
+          width: '100%',
           backgroundColor: colors.card,
           borderTopColor: colors.border,
           padding: 24,
@@ -898,7 +999,7 @@ export default function LoginScreen() {
               )}
 
               {forgotStep === 'request' ? (
-                <View>
+                <ScrollView bounces={false} keyboardShouldPersistTaps="handled">
                   <Text style={[styles.label, { color: colors.text }]}>Registered Email</Text>
                   <View
                     style={[
@@ -926,18 +1027,22 @@ export default function LoginScreen() {
                     style={[
                       styles.primaryBtn,
                       { backgroundColor: colors.primary },
-                      forgotLoading && styles.btnDisabled,
+                      (forgotLoading || (resendCooldown > 0 && lastForgotEmailSent === forgotEmail.trim().toLowerCase())) && styles.btnDisabled,
                     ]}
                     onPress={handleSendRecoveryCode}
-                    disabled={forgotLoading}
+                    disabled={forgotLoading || (resendCooldown > 0 && lastForgotEmailSent === forgotEmail.trim().toLowerCase())}
                   >
                     {forgotLoading ? (
                       <ActivityIndicator color={colors.textOnSilver || '#B5504F'} />
                     ) : (
-                      <Text style={[styles.primaryBtnText, { color: colors.textOnSilver || '#B5504F' }]}>Send Recovery Code</Text>
+                      <Text style={[styles.primaryBtnText, { color: colors.textOnSilver || '#B5504F' }]}>
+                        {resendCooldown > 0 && lastForgotEmailSent === forgotEmail.trim().toLowerCase()
+                          ? `Wait ${resendCooldown}s to Resend`
+                          : 'Send Recovery Code'}
+                      </Text>
                     )}
                   </TouchableOpacity>
-                </View>
+                </ScrollView>
               ) : (
                 <ScrollView bounces={false} keyboardShouldPersistTaps="handled">
                   <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>

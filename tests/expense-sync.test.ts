@@ -59,6 +59,17 @@ describe('QA-19 legacy allocation rows', () => {
     const [normalized] = normalizeExpensesForTrip([{...legacy,merchant_name}],members);
     expect(expenseCardSplit(normalized,'member')).toEqual({split_count:1,impact_paise:10000});
   });
+  test('preserves notes and paid_to metadata from merchant_name JSON', () => {
+    const merchant_name = JSON.stringify({
+      notes: 'Paid to Chai Point',
+      paid_to: 'Chai Point',
+      splits: [{ member_id: 'member', amount: 5000 }, { member_id: 'guest', amount: 5000 }],
+    });
+    const [normalized] = normalizeExpensesForTrip([{ ...legacy, description: 'Evening Tea', merchant_name }], members);
+    expect(normalized.description).toBe('Evening Tea');
+    expect(normalized.notes).toBe('Paid to Chai Point');
+    expect(normalized.paid_to).toBe('Chai Point');
+  });
 });
 
 describe('QA-04 cache reconciliation', () => {

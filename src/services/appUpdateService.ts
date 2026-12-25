@@ -5,12 +5,12 @@ import Constants from 'expo-constants';
 export const CURRENT_APP_VERSION =
   Application.nativeApplicationVersion ||
   Constants.expoConfig?.version ||
-  '1.0.87';
+  '1.0.88';
 export const CURRENT_BUILD_NUMBER = Number(
   Application.nativeBuildVersion ||
   Constants.expoConfig?.android?.versionCode ||
   Constants.expoConfig?.ios?.buildNumber ||
-  87
+  88
 );
 
 export const PLAY_STORE_PACKAGE = 'com.splityourtrip';
@@ -65,6 +65,9 @@ export interface PlayUpdateCheckResult {
 
 export interface AppUpdateInfo {
   isUpdateAvailable: boolean;
+  isUpdateDownloaded?: boolean;
+  source?: 'google_play' | 'app_store' | 'none';
+  playStoreUpdate?: PlayUpdateCheckResult | null;
   currentVersion: string;
   currentBuildNumber: number;
   latestVersion: string;
@@ -162,6 +165,44 @@ export async function completeGooglePlayUpdate(): Promise<boolean> {
   }
 }
 
+let isInstallAlertVisible = false;
+
+/**
+ * Show system prompt to restart and finish installing a downloaded Google Play update.
+ */
+export function showUpdateReadyToInstallAlert(onComplete?: () => void): void {
+  if (isInstallAlertVisible) return;
+  isInstallAlertVisible = true;
+  Alert.alert(
+    'Update Ready to Install',
+    'The new version of SplitYourTrip has been downloaded from Google Play. Restart the app now to finish updating.',
+    [
+      {
+        text: 'Later',
+        style: 'cancel',
+        onPress: () => {
+          isInstallAlertVisible = false;
+        },
+      },
+      {
+        text: 'Restart & Install',
+        style: 'default',
+        onPress: () => {
+          isInstallAlertVisible = false;
+          completeGooglePlayUpdate().catch(() => {});
+          onComplete?.();
+        },
+      },
+    ],
+    {
+      cancelable: true,
+      onDismiss: () => {
+        isInstallAlertVisible = false;
+      },
+    }
+  );
+}
+
 /**
  * Listen for Google Play flexible update download completion.
  */
@@ -171,20 +212,7 @@ export function subscribeToPlayUpdateDownloaded(onDownloaded: () => void): () =>
   }
 
   const sub = playUpdateEmitter.addListener('onPlayUpdateDownloaded', () => {
-    Alert.alert(
-      'Update Ready to Install',
-      'The new version of SplitYourTrip has been downloaded. Restart the app now to finish updating.',
-      [
-        { text: 'Later', style: 'cancel' },
-        {
-          text: 'Restart & Install',
-          style: 'default',
-          onPress: () => {
-            completeGooglePlayUpdate().catch(() => {});
-          },
-        },
-      ]
-    );
+    showUpdateReadyToInstallAlert();
     onDownloaded();
   });
 
@@ -194,7 +222,29 @@ export function subscribeToPlayUpdateDownloaded(onDownloaded: () => void): () =>
 }
 
 /**
- * Query latest release from GitHub API or Apple iTunes lookup.
+ * Check if a flexible Google Play update finished downloading or an immediate update
+ * needs to resume when returning the app to the foreground.
+ */
+export async function checkGooglePlayPendingUpdate(): Promise<void> {
+  if (Platform.OS !== 'android') return;
+  const playResult = await checkGooglePlayUpdate();
+  if (!playResult) return;
+
+  if (playResult.installStatus === PlayInstallStatus.DOWNLOADED) {
+    showUpdateReadyToInstallAlert();
+    return;
+  }
+
+  if (
+    playResult.updateAvailability === PlayUpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS &&
+    playResult.isImmediateAllowed
+  ) {
+    await startGooglePlayUpdate(true).catch(() => {});
+  }
+}
+
+/**
+ * Query latest release from Google Play In-App Updates API (Android) or Apple iTunes lookup (iOS).
  */
 export async function checkForAppUpdates(): Promise<AppUpdateInfo> {
   let latestVersion = CURRENT_APP_VERSION;
@@ -204,23 +254,67 @@ export async function checkForAppUpdates(): Promise<AppUpdateInfo> {
   let directApkUrl: string | null = null;
   let publishedAt: string | undefined = undefined;
 
-  // 1. Android: First check Google Play Core directly
+  // 1. Android: Google Play In-App Updates API is the sole source of truth.
+  //    Never fall back to GitHub releases on Android (CI/prerelease APK tags can be newer
+  //    than Play Store and would falsely prompt users to update from Google Play).
   if (Platform.OS === 'android') {
     const playResult = await checkGooglePlayUpdate();
-    if (playResult && playResult.updateAvailability === PlayUpdateAvailability.UPDATE_AVAILABLE) {
+    if (playResult && playResult.installStatus === PlayInstallStatus.DOWNLOADED) {
       return {
-        isUpdateAvailable: true,
+        isUpdateAvailable: false,
+        isUpdateDownloaded: true,
+        source: 'google_play',
+        playStoreUpdate: playResult,
         currentVersion: CURRENT_APP_VERSION,
         currentBuildNumber: CURRENT_BUILD_NUMBER,
-        latestVersion: `1.0.${playResult.availableVersionCode}`,
+        latestVersion: CURRENT_APP_VERSION,
+        latestBuildNumber: playResult.availableVersionCode || CURRENT_BUILD_NUMBER,
+        releaseTitle: 'Update Ready to Install',
+        releaseNotes: 'Downloaded from Google Play. Restart to finish updating.',
+        playStoreUrl: PLAY_STORE_URL,
+        appStoreUrl: APP_STORE_URL,
+        directApkUrl: null,
+      };
+    }
+
+    if (
+      playResult &&
+      (playResult.updateAvailability === PlayUpdateAvailability.UPDATE_AVAILABLE ||
+        playResult.updateAvailability === PlayUpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS)
+    ) {
+      return {
+        isUpdateAvailable: true,
+        isUpdateDownloaded: false,
+        source: 'google_play',
+        playStoreUpdate: playResult,
+        currentVersion: CURRENT_APP_VERSION,
+        currentBuildNumber: CURRENT_BUILD_NUMBER,
+        latestVersion: CURRENT_APP_VERSION,
         latestBuildNumber: playResult.availableVersionCode,
-        releaseTitle: `SplitYourTrip Update (${playResult.availableVersionCode})`,
+        releaseTitle: `Google Play Update (build ${playResult.availableVersionCode})`,
         releaseNotes: 'Official Google Play Store in-app update available.',
         playStoreUrl: PLAY_STORE_URL,
         appStoreUrl: APP_STORE_URL,
+        directApkUrl: null,
         publishedAt: new Date().toISOString(),
       };
     }
+
+    return {
+      isUpdateAvailable: false,
+      isUpdateDownloaded: false,
+      source: 'none',
+      playStoreUpdate: playResult,
+      currentVersion: CURRENT_APP_VERSION,
+      currentBuildNumber: CURRENT_BUILD_NUMBER,
+      latestVersion: CURRENT_APP_VERSION,
+      latestBuildNumber: CURRENT_BUILD_NUMBER,
+      releaseTitle: 'Up to Date',
+      releaseNotes: '',
+      playStoreUrl: PLAY_STORE_URL,
+      appStoreUrl: APP_STORE_URL,
+      directApkUrl: null,
+    };
   }
 
   // 2. iOS: Check iTunes lookup API if available
@@ -240,47 +334,6 @@ export async function checkForAppUpdates(): Promise<AppUpdateInfo> {
     } catch {}
   }
 
-  // APK releases must never override the iOS App Store listing.
-  if (Platform.OS !== 'ios') {
-    try {
-      const res = await fetch(GITHUB_LATEST_RELEASE_URL, {
-        headers: {
-          Accept: 'application/vnd.github.v3+json',
-          'User-Agent': 'SplitYourTrip-MobileApp',
-        },
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        const tag = data.tag_name || data.name || '';
-        const parsed = parseReleaseTag(tag);
-        if (parsed.version) {
-          latestVersion = parsed.version;
-        }
-        if (parsed.buildNumber) {
-          latestBuildNumber = parsed.buildNumber;
-        }
-        releaseTitle = data.name || tag;
-        releaseNotes = data.body || '';
-        publishedAt = data.published_at;
-
-        if (Array.isArray(data.assets)) {
-          const apkAsset = data.assets.find(
-            (a: any) =>
-              typeof a.name === 'string' &&
-              a.name.endsWith('.apk') &&
-              !a.name.includes('debug')
-          );
-          if (apkAsset?.browser_download_url) {
-            directApkUrl = apkAsset.browser_download_url;
-          }
-        }
-      }
-    } catch (err) {
-      console.log('[AppUpdateService] GitHub check error:', err);
-    }
-  }
-
   const isVersionGreater = compareVersions(latestVersion, CURRENT_APP_VERSION) > 0;
   const isBuildGreater =
     latestBuildNumber !== undefined && latestBuildNumber > CURRENT_BUILD_NUMBER;
@@ -288,6 +341,8 @@ export async function checkForAppUpdates(): Promise<AppUpdateInfo> {
 
   return {
     isUpdateAvailable,
+    isUpdateDownloaded: false,
+    source: Platform.OS === 'ios' && isUpdateAvailable ? 'app_store' : 'none',
     currentVersion: CURRENT_APP_VERSION,
     currentBuildNumber: CURRENT_BUILD_NUMBER,
     latestVersion,
@@ -392,28 +447,55 @@ export async function promptPlatformUpdate(
   }
 
   if (Platform.OS === 'android') {
+    if (updateInfo.isUpdateDownloaded) {
+      showUpdateReadyToInstallAlert();
+      return;
+    }
+
+    const playMeta = updateInfo.playStoreUpdate;
+    const isConfirmedPlayUpdate =
+      playMeta?.updateAvailability === PlayUpdateAvailability.UPDATE_AVAILABLE ||
+      playMeta?.updateAvailability === PlayUpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS;
+
+    if (!isConfirmedPlayUpdate) {
+      return;
+    }
+
+    const isInProgress =
+      playMeta.updateAvailability === PlayUpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS;
+    const shouldUseImmediate = isInProgress || !playMeta.isFlexibleAllowed;
+
+    if (!playMeta.isFlexibleAllowed && !playMeta.isImmediateAllowed) {
+      return;
+    }
+
     try {
-      // Trigger official Google Play Core native bottom drawer
-      await startGooglePlayUpdate(false);
+      // Trigger official Google Play In-App Update bottom-sheet drawer
+      const result = await startGooglePlayUpdate(shouldUseImmediate);
+      if (result === 'UPDATE_CANCELED') {
+        onDismiss?.();
+      }
     } catch (err) {
-      console.log('[promptPlatformUpdate] Google Play Core update flow unavailable, falling back:', err);
-      // Fallback for sideloaded/dev APKs where Play Core returns UPDATE_NOT_AVAILABLE
-      Alert.alert(
-        'Update Available',
-        `A new version (v${updateInfo.latestVersion}) is available on Google Play. Would you like to update now?`,
-        [
-          {
-            text: 'Not Now',
-            style: 'cancel',
-            onPress: () => onDismiss?.(),
-          },
-          {
-            text: 'Open Google Play',
-            style: 'default',
-            onPress: () => openGooglePlayStore(),
-          },
-        ]
-      );
+      console.log('[promptPlatformUpdate] Google Play In-App Update flow failed:', err);
+      // Only fall back to Play Store if Google Play explicitly confirmed an update exists.
+      if (playMeta.updateAvailability === PlayUpdateAvailability.UPDATE_AVAILABLE) {
+        Alert.alert(
+          'Update Available',
+          'A new version of SplitYourTrip is available on Google Play. Would you like to update now?',
+          [
+            {
+              text: 'Not Now',
+              style: 'cancel',
+              onPress: () => onDismiss?.(),
+            },
+            {
+              text: 'Open Google Play',
+              style: 'default',
+              onPress: () => openGooglePlayStore(),
+            },
+          ]
+        );
+      }
     }
     return;
   }

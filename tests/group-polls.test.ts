@@ -1,5 +1,6 @@
 import {
   applyOptimisticPollVote,
+  formatPollShareText,
   isLedgerTypeRejectionError,
   isMissingRpcError,
   planToChatPolls,
@@ -170,4 +171,103 @@ test('classifies missing RPC and ledger type errors accurately', () => {
   ).toBe(true);
   expect(isMissingRpcError({ code: '42501', message: 'permission denied' }, 'group_poll_history')).toBe(false);
   expect(isLedgerTypeRejectionError({ code: 'P0002' })).toBe(true);
+});
+
+test('supports clear_vote, close/reopen, edit_poll option remapping, delete_poll, and share formatting', () => {
+  const base: ChatPoll[] = [
+    {
+      id: 'ch-1',
+      question: 'Dinner spot?',
+      created_at: '2026-12-25T10:00:00Z',
+      author: 'm1',
+      options: ['Pizza', 'Momos', 'Sushi'],
+      multiple: true,
+      attendance: false,
+      converted: false,
+      closed: false,
+      votes: { m1: [0, 2], m2: [0], m3: [1, 2] },
+    },
+    {
+      id: 'att-1',
+      question: 'Goa weekend?',
+      created_at: '2026-12-25T11:00:00Z',
+      author: 'm1',
+      options: ['Yes', 'No'],
+      multiple: false,
+      attendance: true,
+      converted: false,
+      closed: false,
+      votes: { m1: [0], m2: [1] },
+    },
+  ];
+
+  // Clear attendance vote
+  const clearedAtt = applyOptimisticPollVote(base, 'm2', 'clear_vote', { poll: 'att-1' });
+  expect(clearedAtt[1].votes).toEqual({ m1: [0] });
+
+  // Close & reopen poll
+  const closed = applyOptimisticPollVote(clearedAtt, 'm1', 'close_poll', { poll: 'ch-1' });
+  expect(closed[0].closed).toBe(true);
+  const reopened = applyOptimisticPollVote(closed, 'm1', 'reopen_poll', { poll: 'ch-1' });
+  expect(reopened[0].closed).toBe(false);
+
+  // Edit choice poll: remove Pizza (0), keep Momos (1 -> 0) & Sushi (2 -> 1), add Tacos (-1), switch to single-select
+  const edited = applyOptimisticPollVote(reopened, 'm1', 'edit_poll', {
+    poll: 'ch-1',
+    title: 'Final dinner spot?',
+    labels: ['Momos', 'Sushi', 'Tacos'],
+    multi: false,
+    selected: [1, 2, -1],
+  });
+  expect(edited[0].question).toBe('Final dinner spot?');
+  expect(edited[0].options).toEqual(['Momos', 'Sushi', 'Tacos']);
+  expect(edited[0].multiple).toBe(false);
+  // m1 had [0, 2] -> Sushi is now 1
+  expect(edited[0].votes.m1).toEqual([1]);
+  // m2 only voted for removed Pizza (0) -> removed
+  expect(edited[0].votes.m2).toBeUndefined();
+  // m3 had [1, 2] -> single-select clamps to first remaining [0] (Momos)
+  expect(edited[0].votes.m3).toEqual([0]);
+
+  // Share text
+  const shareText = formatPollShareText(edited[0]);
+  expect(shareText).toContain('Poll: Final dinner spot?');
+  expect(shareText).toContain('• Momos (1)');
+  expect(shareText).toContain('• Sushi (1)');
+  expect(shareText).toContain('2 votes · Open');
+
+  // Delete poll
+  const afterDelete = applyOptimisticPollVote(edited, 'm1', 'delete_poll', { poll: 'ch-1' });
+  expect(afterDelete).toHaveLength(1);
+  expect(afterDelete[0].id).toBe('att-1');
+});
+
+test('planToChatPolls preserves closed state on both attendance and choice polls', () => {
+  const polls = planToChatPolls({
+    me: 'm1',
+    polls: [
+      {
+        id: 'att-closed',
+        question: 'Closed trip poll',
+        created_at: '2026-12-25T10:00:00Z',
+        author: 'm1',
+        closed: true,
+        votes: { m1: true },
+      },
+    ],
+    choices: [
+      {
+        id: 'ch-closed',
+        question: 'Closed choice poll',
+        created_at: '2026-12-25T11:00:00Z',
+        author: 'm1',
+        options: ['A', 'B'],
+        multiple: false,
+        closed: true,
+        votes: { m1: [0] },
+      },
+    ],
+  });
+  expect(polls[0].closed).toBe(true);
+  expect(polls[1].closed).toBe(true);
 });

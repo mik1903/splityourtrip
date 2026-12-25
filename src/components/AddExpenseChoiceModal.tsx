@@ -303,73 +303,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                 Choose how you want to split this expense:
               </Text>
 
-              {/* Option 1: In a Trip */}
-              <TouchableOpacity
-                style={[
-                  styles.choiceCard,
-                  {
-                    backgroundColor: isDark ? colors.card : '#FFFFFF',
-                    borderColor: colors.border,
-                  },
-                ]}
-                onPress={() => setStep('select_trip')}
-                activeOpacity={0.75}
-              >
-                <View
-                  style={[
-                    styles.iconCircle,
-                    {
-                      backgroundColor: isDark
-                        ? 'rgba(232, 236, 242, 0.14)'
-                        : 'rgba(43, 47, 54, 0.08)',
-                    },
-                  ]}
-                >
-                  <Ionicons name="airplane" size={22} color={colors.primary} />
-                </View>
-                <View style={styles.choiceTextContainer}>
-                  <Text style={[styles.choiceTitle, { color: colors.text }]}>
-                    Add to a Group or Trip
-                  </Text>
-                  <Text style={[styles.choiceDesc, { color: colors.textSecondary }]}>
-                    Split with members of a group or trip
-                  </Text>
-                </View>
-                <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
-              </TouchableOpacity>
-
-              {/* Option 2: Single User / Friend */}
-              <TouchableOpacity
-                style={[
-                  styles.choiceCard,
-                  {
-                    backgroundColor: isDark ? colors.card : '#FFFFFF',
-                    borderColor: colors.border,
-                  },
-                ]}
-                onPress={() => {
-                  setStep('select_friend');
-                  if (contacts.length === 0) {
-                    initContacts();
-                  }
-                }}
-                activeOpacity={0.75}
-              >
-                <View style={[styles.iconCircle, { backgroundColor: colors.successBg }]}>
-                  <Ionicons name="person-add" size={22} color={colors.success} />
-                </View>
-                <View style={styles.choiceTextContainer}>
-                  <Text style={[styles.choiceTitle, { color: colors.text }]}>
-                    Split with a Friend / Single User
-                  </Text>
-                  <Text style={[styles.choiceDesc, { color: colors.textSecondary }]}>
-                    Direct 1-on-1 split with a contact or friend
-                  </Text>
-                </View>
-                <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
-              </TouchableOpacity>
-
-              {/* Option: Personal Expense (You) */}
+              {/* Option 1: Personal Expense (You) — Always on top */}
               <TouchableOpacity
                 style={[
                   styles.choiceCard,
@@ -407,7 +341,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                   <Ionicons name="person" size={22} color={isDark ? '#E8ECF2' : '#2B2F36'} />
                 </View>
                 <View style={styles.choiceTextContainer}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                     <Text style={[styles.choiceTitle, { color: colors.text }]}>
                       Personal Expense (You)
                     </Text>
@@ -428,6 +362,72 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
                   </View>
                   <Text style={[styles.choiceDesc, { color: colors.textSecondary }]}>
                     Track an expense spent on yourself (not split)
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+              </TouchableOpacity>
+
+              {/* Option 2: In a Trip */}
+              <TouchableOpacity
+                style={[
+                  styles.choiceCard,
+                  {
+                    backgroundColor: isDark ? colors.card : '#FFFFFF',
+                    borderColor: colors.border,
+                  },
+                ]}
+                onPress={() => setStep('select_trip')}
+                activeOpacity={0.75}
+              >
+                <View
+                  style={[
+                    styles.iconCircle,
+                    {
+                      backgroundColor: isDark
+                        ? 'rgba(232, 236, 242, 0.14)'
+                        : 'rgba(43, 47, 54, 0.08)',
+                    },
+                  ]}
+                >
+                  <Ionicons name="airplane" size={22} color={colors.primary} />
+                </View>
+                <View style={styles.choiceTextContainer}>
+                  <Text style={[styles.choiceTitle, { color: colors.text }]}>
+                    Add to a Group or Trip
+                  </Text>
+                  <Text style={[styles.choiceDesc, { color: colors.textSecondary }]}>
+                    Split with members of a group or trip
+                  </Text>
+                </View>
+                <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+              </TouchableOpacity>
+
+              {/* Option 3: Single User / Friend */}
+              <TouchableOpacity
+                style={[
+                  styles.choiceCard,
+                  {
+                    backgroundColor: isDark ? colors.card : '#FFFFFF',
+                    borderColor: colors.border,
+                  },
+                ]}
+                onPress={() => {
+                  setStep('select_friend');
+                  if (contacts.length === 0) {
+                    initContacts();
+                  }
+                }}
+                activeOpacity={0.75}
+              >
+                <View style={[styles.iconCircle, { backgroundColor: colors.successBg }]}>
+                  <Ionicons name="person-add" size={22} color={colors.success} />
+                </View>
+                <View style={styles.choiceTextContainer}>
+                  <Text style={[styles.choiceTitle, { color: colors.text }]}>
+                    Split with a Friend / Single User
+                  </Text>
+                  <Text style={[styles.choiceDesc, { color: colors.textSecondary }]}>
+                    Direct 1-on-1 split with a contact or friend
                   </Text>
                 </View>
                 <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />

@@ -61,7 +61,8 @@ class ChatOutboxManager {
   private isProcessing = false;
   private changeListeners: Set<OutboxChangeListener> = new Set();
   private sentCallbacks: Set<MessageSentCallback> = new Set();
-  private retryTimer: NodeJS.Timeout | null = null;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryAttempt = 0;
   private isInitialized = false;
 
   constructor() {
@@ -70,7 +71,7 @@ class ChatOutboxManager {
       this.queue=[];
       this.notifyListeners();
       if(accountId())void this.loadQueue().then(()=>{
-        if(this.queue.length){this.ensureRetryHeartbeat();void this.processQueue()}
+        if(this.queue.length){this.scheduleRetry();void this.processQueue()}
       });
     });
     this.init();
@@ -85,6 +86,7 @@ class ChatOutboxManager {
     if (Platform.OS !== 'web') {
       AppState.addEventListener('change', state => {
         if (state === 'active') {
+          this.retryAttempt = 0;
           this.processQueue();
         }
       });
@@ -92,13 +94,14 @@ class ChatOutboxManager {
 
     if (typeof window !== 'undefined') {
       window.addEventListener('online', () => {
+        this.retryAttempt = 0;
         this.processQueue();
       });
     }
 
     // If there were leftover items from previous session, process them
     if (this.queue.length > 0) {
-      this.ensureRetryHeartbeat();
+      this.scheduleRetry();
       this.processQueue();
     }
   }
@@ -228,7 +231,8 @@ class ChatOutboxManager {
       this.queue.push(item);
     }
     await this.saveQueue();
-    this.ensureRetryHeartbeat();
+    this.retryAttempt = 0;
+    this.stopRetryHeartbeat();
     this.processQueue();
   }
 
@@ -246,20 +250,22 @@ class ChatOutboxManager {
     }
   }
 
-  private ensureRetryHeartbeat() {
-    if (this.retryTimer) return;
-    this.retryTimer = setInterval(() => {
+  private scheduleRetry() {
+    if (this.retryTimer || this.queue.length === 0) return;
+    const delayMs = Math.min(60000, 4000 * Math.pow(2, this.retryAttempt));
+    this.retryAttempt = Math.min(this.retryAttempt + 1, 4);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
       if (this.queue.length > 0) {
         Promise.resolve(this.processQueue()).catch(() => {});
-      } else {
-        this.stopRetryHeartbeat();
       }
-    }, 4000);
+    }, delayMs);
   }
 
   private stopRetryHeartbeat() {
+    this.retryAttempt = 0;
     if (this.retryTimer) {
-      clearInterval(this.retryTimer);
+      clearTimeout(this.retryTimer);
       this.retryTimer = null;
     }
   }
@@ -460,6 +466,8 @@ class ChatOutboxManager {
       this.isProcessing = false;
       if (this.queue.length === 0) {
         this.stopRetryHeartbeat();
+      } else {
+        this.scheduleRetry();
       }
     }
   }
@@ -476,7 +484,8 @@ class ChatOutboxManager {
         this.saveQueue();
       }
     }
-    this.ensureRetryHeartbeat();
+    this.retryAttempt = 0;
+    this.stopRetryHeartbeat();
     this.processQueue();
   }
 }

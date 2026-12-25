@@ -38,7 +38,7 @@ export function useExpenseSnapshot() {
       if (manual) await store.fetchTrips(undefined, true);
       if (id !== syncId.current) return;
       const ids = useTripStore.getState().trips.map(t => t.id);
-      const ok = await store.prefetchAllTripDetails(ids);
+      const ok = await store.prefetchAllTripDetails(ids, manual);
       if (id !== syncId.current) return;
       await read();
       if (id === syncId.current) setSync({ scope, ok });

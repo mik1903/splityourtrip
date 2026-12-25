@@ -13,7 +13,6 @@ import {
   Keyboard,
   Platform,
   Linking,
-  Switch,
   Image,
   Modal,
   StatusBar,
@@ -22,7 +21,6 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import * as Location from 'expo-location';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
 import {
@@ -39,6 +37,8 @@ import { formatCurrencyAmount, getCurrencyInfo } from '../../../../src/services/
 import { PaymentMode, SplitType, TripMember } from '../../../../src/types/database';
 import { ChangeEntityModal, SelectedEntity } from '../../../../src/components/ChangeEntityModal';
 import { useNotificationStore } from '../../../../src/features/notifications/useNotificationStore';
+import ExpenseLocationPicker from '../../../../src/components/ExpenseLocationPicker';
+import { LocationSelection, saveRecentLocation } from '../../../../src/services/locationService';
 
 const PAGE_SIZE = 10;
 const CATEGORIES = ['Food', 'Stay', 'Fuel', 'Tickets', 'Groceries', 'General'];
@@ -71,6 +71,7 @@ export default function BillDetailScreen() {
     deleteExpense,
     moveExpenseToTrip,
     findOrCreateFriendSplitTrip,
+    getOrCreatePersonalTrip,
     disputeExpense,
     resolveExpenseDispute,
   } = useTripStore();
@@ -90,6 +91,8 @@ export default function BillDetailScreen() {
   // Edit mode state (only available to creator of the expense)
   const [isEditing, setIsEditing] = useState(false);
   const [editDescription, setEditDescription] = useState('');
+  const [editNotes, setEditNotes] = useState('');
+  const [editPaidTo, setEditPaidTo] = useState('');
   const [editAmountRupees, setEditAmountRupees] = useState('');
   const [editCategory, setEditCategory] = useState('General');
   const [editPaymentMode, setEditPaymentMode] = useState<PaymentMode>('upi');
@@ -100,7 +103,7 @@ export default function BillDetailScreen() {
   const [editUseLocation, setEditUseLocation] = useState(false);
   const [editLocationName, setEditLocationName] = useState<string | null>(null);
   const [editCoords, setEditCoords] = useState<{ latitude: number; longitude: number } | null>(null);
-  const [editFetchingLocation, setEditFetchingLocation] = useState(false);
+  const [editLocationMeta, setEditLocationMeta] = useState<LocationSelection | null>(null);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -228,6 +231,11 @@ export default function BillDetailScreen() {
     return findMyMember(tripMembers, user?.id, currentUserPhone);
   }, [tripMembers, user?.id, currentUserPhone]);
 
+  const orderedTripMembers = useMemo(() => {
+    if (!myMember) return tripMembers;
+    return [myMember, ...tripMembers.filter(m => m.id !== myMember.id)];
+  }, [tripMembers, myMember]);
+
   // Determine if current user created this expense (only creator can edit; others view only)
   const canEdit = useMemo(() => {
     if (!expense) return false;
@@ -257,6 +265,8 @@ export default function BillDetailScreen() {
   useEffect(() => {
     if (expense && !isEditing) {
       setEditDescription(expense.description || '');
+      setEditNotes(expense.notes || (expense.paid_to ? `Paid to ${expense.paid_to}` : ''));
+      setEditPaidTo(expense.paid_to || '');
       setEditAmountRupees(((Number(expense.amount) || 0) / 100).toString());
       setEditCategory(expense.category || 'General');
       setEditPaymentMode((expense.payment_mode as PaymentMode) || 'upi');
@@ -395,8 +405,13 @@ export default function BillDetailScreen() {
       setErrorMsg('Please enter a valid amount greater than 0.');
       return;
     }
-    if (!editDescription.trim()) {
-      setErrorMsg('Please enter a description.');
+    const finalTitle = editDescription.trim() || editNotes.trim();
+    const finalNotes =
+      editDescription.trim() && editNotes.trim() && editNotes.trim() !== editDescription.trim()
+        ? editNotes.trim()
+        : null;
+    if (!finalTitle) {
+      setErrorMsg('Please enter a title or description.');
       return;
     }
     if (!tripMembers.some(m => m.id === editPaidBy)) {
@@ -435,7 +450,9 @@ export default function BillDetailScreen() {
       tripId,
       expenseId: expense.id,
       amountPaise,
-      description: editDescription.trim(),
+      description: finalTitle,
+      notes: finalNotes,
+      paidTo: editPaidTo.trim() || null,
       category: editCategory,
       paidByMemberId: editPaidBy || expense.paid_by,
       paymentMode: editPaymentMode,
@@ -456,6 +473,19 @@ export default function BillDetailScreen() {
     setSaving(false);
 
     if (ok) {
+      if (editUseLocation && editLocationName) {
+        const parts = editLocationName.split(',').map(p => p.trim()).filter(Boolean);
+        saveRecentLocation(
+          editLocationMeta || {
+            label: editLocationName,
+            title: parts[0] || editLocationName,
+            subtitle: parts.slice(1).join(', '),
+            latitude: editCoords?.latitude ?? null,
+            longitude: editCoords?.longitude ?? null,
+            source: 'manual',
+          }
+        ).catch(() => {});
+      }
       setIsEditing(false);
       Alert.alert('Bill Updated', 'The bill details and member balances have been updated.');
     } else {
@@ -503,7 +533,13 @@ export default function BillDetailScreen() {
     let targetTripId = entity.type === 'trip' ? entity.id : '';
     let targetName = entity.name;
 
-    if (entity.type === 'friend' && entity.friend) {
+    if (entity.type === 'personal') {
+      const personalTrip = await getOrCreatePersonalTrip();
+      if (personalTrip) {
+        targetTripId = personalTrip.id;
+        targetName = 'Personal (You)';
+      }
+    } else if (entity.type === 'friend' && entity.friend) {
       const friendTrip = await findOrCreateFriendSplitTrip(entity.friend);
       if (friendTrip) {
         targetTripId = friendTrip.id;
@@ -948,6 +984,21 @@ export default function BillDetailScreen() {
               {expense.description}
             </Text>
 
+            {(() => {
+              const detailDesc =
+                expense.notes?.trim() ||
+                (expense.paid_to ? `Paid to ${expense.paid_to}` : '');
+              if (!detailDesc || detailDesc === expense.description?.trim()) return null;
+              return (
+                <View style={styles.billDescriptionRow}>
+                  <Ionicons name="document-text-outline" size={14} color={colors.textSecondary} />
+                  <Text style={[styles.billDescriptionText, { color: colors.textSecondary }]}>
+                    {detailDesc}
+                  </Text>
+                </View>
+              );
+            })()}
+
             <Text
               style={[
                 styles.billAmount,
@@ -1047,25 +1098,30 @@ export default function BillDetailScreen() {
                       </Text>
                     )}
                   </View>
-                  {expense.latitude && expense.longitude && (
+                  {(expense.latitude && expense.longitude) || expense.location ? (
                     <TouchableOpacity
                       style={[styles.mapOpenBtn, { backgroundColor: colors.primary }]}
                       onPress={() => {
-                        const lat = expense.latitude;
-                        const lng = expense.longitude;
-                        const label = encodeURIComponent(expense.description || 'Expense Location');
-                        const url = Platform.select({
-                          ios: `maps:0,0?q=${label}@${lat},${lng}`,
-                          android: `geo:0,0?q=${lat},${lng}(${label})`,
-                          default: `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`,
-                        });
-                        if (url) openPrivateMedia(url).catch(() => {});
+                        if (expense.latitude && expense.longitude) {
+                          const lat = expense.latitude;
+                          const lng = expense.longitude;
+                          const label = encodeURIComponent(expense.location || expense.description || 'Expense Location');
+                          const url = Platform.select({
+                            ios: `maps:0,0?q=${label}@${lat},${lng}`,
+                            android: `geo:0,0?q=${lat},${lng}(${label})`,
+                            default: `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`,
+                          });
+                          if (url) openPrivateMedia(url).catch(() => {});
+                        } else if (expense.location) {
+                          const query = encodeURIComponent(expense.location);
+                          openPrivateMedia(`https://www.google.com/maps/search/?api=1&query=${query}`).catch(() => {});
+                        }
                       }}
                     >
                       <Ionicons name="map-outline" size={14} color={colors.textOnSilver || '#B5504F'} />
                       <Text style={[styles.mapOpenBtnText, { color: colors.textOnSilver || '#B5504F' }]}>View Map</Text>
                     </TouchableOpacity>
-                  )}
+                  ) : null}
                 </View>
               </View>
             </>
@@ -1465,7 +1521,7 @@ export default function BillDetailScreen() {
           />
 
           <Text style={[styles.fieldLabel, { color: colors.textSecondary, marginTop: 14 }]}>
-            Description
+            Title
           </Text>
           <TextInput
             style={[
@@ -1480,6 +1536,26 @@ export default function BillDetailScreen() {
             onChangeText={setEditDescription}
             placeholder="e.g. Dinner, Cab, Hotel"
             placeholderTextColor={colors.textMuted}
+          />
+
+          <Text style={[styles.fieldLabel, { color: colors.textSecondary, marginTop: 14 }]}>
+            Description
+          </Text>
+          <TextInput
+            style={[
+              styles.inputField,
+              {
+                backgroundColor: colors.inputBackground,
+                borderColor: colors.border,
+                color: colors.text,
+                minHeight: 46,
+              },
+            ]}
+            value={editNotes}
+            onChangeText={setEditNotes}
+            placeholder="e.g. Paid to merchant, extra notes..."
+            placeholderTextColor={colors.textMuted}
+            multiline
           />
 
           <Text style={[styles.fieldLabel, { color: colors.textSecondary, marginTop: 14 }]}>
@@ -1545,7 +1621,7 @@ export default function BillDetailScreen() {
             Who Paid?
           </Text>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginVertical: 6 }}>
-            {tripMembers.map(m => {
+            {orderedTripMembers.map(m => {
               const isSelected = editPaidBy === m.id || Boolean(m.profile_id && editPaidBy === m.profile_id);
               return (
                 <TouchableOpacity
@@ -1577,114 +1653,38 @@ export default function BillDetailScreen() {
           </ScrollView>
 
           {/* Location in Edit Mode */}
-          <Text style={[styles.fieldLabel, { color: colors.textSecondary, marginTop: 14 }]}>
-            Location
-          </Text>
-          <View
-            style={[
-              styles.locationEditCard,
-              {
-                backgroundColor: colors.inputBackground,
-                borderColor: editUseLocation ? colors.primary : colors.border,
-              },
-            ]}
-          >
-            <View style={styles.locationTopRow}>
-              <View style={[styles.locationIconBox, { backgroundColor: colors.primaryLight }]}>
-                <Ionicons name="location" size={18} color={colors.primary} />
-              </View>
-              <View style={{ flex: 1, marginRight: 8 }}>
-                <Text style={[styles.locationTitle, { color: colors.text }]}>Use this location</Text>
-                <Text style={[styles.locationSubtitle, { color: colors.textSecondary }]}>
-                  {editFetchingLocation
-                    ? 'Detecting location...'
-                    : editUseLocation && editLocationName
-                    ? editLocationName
-                    : 'Attach current GPS location to this bill'}
-                </Text>
-              </View>
-              {editFetchingLocation ? (
-                <ActivityIndicator size="small" color={colors.primary} />
-              ) : (
-                <Switch
-                  value={editUseLocation}
-                  onValueChange={async val => {
-                    if (!val) {
-                      setEditUseLocation(false);
-                      setEditLocationName(null);
-                      setEditCoords(null);
-                      return;
-                    }
-
-                    setEditFetchingLocation(true);
-                    try {
-                      const { status } = await Location.requestForegroundPermissionsAsync();
-                      if (status !== 'granted') {
-                        Alert.alert(
-                          'Location Permission Required',
-                          'Please allow location access to tag where this expense occurred.'
-                        );
-                        setEditUseLocation(false);
-                        setEditFetchingLocation(false);
-                        return;
-                      }
-
-                      setEditUseLocation(true);
-                      const loc = await Location.getCurrentPositionAsync({
-                        accuracy: Location.Accuracy.Balanced,
-                      });
-
-                      const lat = loc.coords.latitude;
-                      const lng = loc.coords.longitude;
-                      setEditCoords({ latitude: lat, longitude: lng });
-
-                      try {
-                        const reverse = await Location.reverseGeocodeAsync({ latitude: lat, longitude: lng });
-                        if (reverse && reverse.length > 0) {
-                          const item = reverse[0];
-                          const parts = [
-                            item.name || item.street,
-                            item.district || item.subregion || item.city,
-                            item.region || item.country,
-                          ].filter(Boolean);
-                          setEditLocationName(
-                            parts.length > 0
-                              ? parts.join(', ')
-                              : `${lat.toFixed(4)}, ${lng.toFixed(4)}`
-                          );
-                        } else {
-                          setEditLocationName(`${lat.toFixed(4)}, ${lng.toFixed(4)}`);
-                        }
-                      } catch {
-                        setEditLocationName(`${lat.toFixed(4)}, ${lng.toFixed(4)}`);
-                      }
-                    } catch (err: any) {
-                      Alert.alert('Location Error', err?.message || 'Could not fetch current location.');
-                      setEditUseLocation(false);
-                    } finally {
-                      setEditFetchingLocation(false);
-                    }
-                  }}
-                  trackColor={{ false: isDark ? '#334155' : '#CBD5E1', true: colors.primary }}
-                  thumbColor={Platform.OS === 'android' ? '#FFFFFF' : undefined}
-                />
-              )}
-            </View>
-
-            {editUseLocation && editLocationName && (
-              <View
-                style={[
-                  styles.locationChip,
-                  { backgroundColor: colors.card, borderColor: colors.borderLight },
-                ]}
-              >
-                <Ionicons name="navigate-circle" size={14} color={colors.primary} />
-                <Text style={[styles.locationChipText, { color: colors.text }]} numberOfLines={1}>
-                  {editLocationName}
-                </Text>
-              </View>
-            )}
-          </View>
+          <ExpenseLocationPicker
+            compact
+            enabled={editUseLocation}
+            onToggleEnabled={val => {
+              setEditUseLocation(val);
+              if (!val) {
+                setEditLocationName(null);
+                setEditCoords(null);
+                setEditLocationMeta(null);
+              }
+            }}
+            locationName={editLocationName}
+            coords={editCoords}
+            onSelectLocation={selection => {
+              if (!selection) {
+                setEditLocationName(null);
+                setEditCoords(null);
+                setEditLocationMeta(null);
+                return;
+              }
+              setEditUseLocation(true);
+              setEditLocationName(selection.label);
+              setEditCoords(
+                selection.latitude != null && selection.longitude != null
+                  ? { latitude: selection.latitude, longitude: selection.longitude }
+                  : null
+              );
+              setEditLocationMeta(selection);
+            }}
+            autoDetectOnMount={false}
+            tripExpenses={tripExpenses}
+          />
 
           {/* Attach Ticket, Receipt or Document */}
           <Text style={[styles.fieldLabel, { color: colors.textSecondary, marginTop: 14 }]}>
@@ -1797,7 +1797,7 @@ export default function BillDetailScreen() {
             Participants ({editParticipants.length})
           </Text>
           <View style={{ marginTop: 6 }}>
-            {tripMembers.map(m => {
+            {orderedTripMembers.map(m => {
               const selected = editParticipants.includes(m.id);
               const eqShare = inputPaise(editEqualAmounts[m.id] ?? '');
 
@@ -2301,6 +2301,17 @@ const styles = StyleSheet.create({
     fontSize: 22,
     fontWeight: '800',
     marginBottom: 6,
+  },
+  billDescriptionRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginBottom: 8,
+  },
+  billDescriptionText: {
+    fontSize: 13.5,
+    fontWeight: '500',
+    flex: 1,
   },
   billAmount: {
     fontSize: 32,

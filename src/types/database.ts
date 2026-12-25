@@ -72,7 +72,9 @@ export interface Expense {
   trip_id: string;
   paid_by: string; // profile_id or member_id
   amount: number; // in paise
-  description: string;
+  description: string; // Primary expense title
+  notes?: string | null; // Secondary description / auto-filled "Paid to ..."
+  paid_to?: string | null; // Extracted merchant/receiver name
   category: string;
   payment_mode?: PaymentMode;
   upi_txn_id?: string | null;
@@ -147,7 +149,7 @@ export interface TripMessage {
   sender_name?: string;
   message?: string;
   content?: string;
-  type?: 'text' | 'expense' | 'dispute' | 'system' | 'image' | 'video' | 'document' | 'audio' | 'payment_settlement' | 'payment_claim' | 'payment_request';
+  type?: 'text' | 'expense' | 'dispute' | 'dispute_resolved' | 'system' | 'image' | 'video' | 'document' | 'audio' | 'payment_settlement' | 'payment_claim' | 'payment_request';
   chat_type?: 'group' | 'individual' | 'trip' | 'user';
   media_url?: string;
   media_name?: string;
@@ -159,6 +161,8 @@ export interface TripMessage {
     trip_id?: string;
     trip_name?: string;
     description: string;
+    notes?: string | null;
+    paid_to?: string | null;
     amount: number;
     currency?: string;
     paid_by_name: string;
@@ -178,6 +182,8 @@ export interface TripMessage {
     disputed_at?: string;
     disputed_amount_paise?: number;
     disputed_date?: string;
+    resolved_by?: string | null;
+    resolved_at?: string | null;
     attachment_url?: string | null;
     screenshot_path?: string | null;
     attachment_name?: string | null;
