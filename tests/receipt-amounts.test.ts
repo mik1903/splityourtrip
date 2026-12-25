@@ -21,6 +21,23 @@ describe('QA-09 local receipt totals', () => {
   });
   test('uses a supporting subtotal for a duplicated glyph', ()=>{
     expect(parseUpiReceipt('Cafe\nSubtotal 100.00\nGrand Total ₹7100.00').amountPaise).toBe(10000);
+    expect(parseUpiReceipt('Cafe\nSubtotal 100.00\nGrand Total ₹2100.00').amountPaise).toBe(10000);
+  });
+  test.each([
+    ['₹ 2 850', 85000],
+    ['2 500', 50000],
+    ['2. 100.00', 10000],
+    ['₹ 2,500', 250000],
+    ['7500', 50000],
+    ['2500', 50000],
+    ['71,200', 120000],
+    ['21,200.50', 120050],
+  ] as Array<[string, number]>)('handles rupee misread as 7 or 2 on UPI screenshots in %s', (line, amount) => {
+    expect(parseUpiReceipt('Payment successful\nPaid to Cafe\n' + line).amountPaise).toBe(amount);
+  });
+  test('does not turn item qty 2 before unit price into currency', () => {
+    const text = 'Cafe\nDosa 2 120.00 240.00\nGrand Total 240.00';
+    expect(parseUpiReceipt(text).amountPaise).toBe(24000);
   });
 });
 

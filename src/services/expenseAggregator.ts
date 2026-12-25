@@ -4,7 +4,9 @@ import {
   normalizeExpensesForTrip,
   findMyMember,
   normalizePhone,
+  computeBalances,
 } from '../features/trips/useTripStore';
+import { ledgerKind } from './tripIdentity';
 import { Expense, Trip, TripMember } from '../types/database';
 
 export interface AnalyzedExpenseItem {
@@ -181,4 +183,61 @@ export function analyzeTripExpenses(
     });
   }
   return items;
+}
+
+export interface DirectoryBalanceSummary {
+  byTripNetPaise: Record<string, number>;
+  toGetPaise: number;
+  toGivePaise: number;
+  netPaise: number;
+}
+
+/**
+ * Combines 1-on-1 friend summary totals with per-group/trip balances from the local snapshot.
+ * Keeps integer Paise units and ignores friend_split/personal ledgers in snapshot summation to prevent double-counting.
+ */
+export function computeDirectorySummary(
+  trips: Pick<Trip, 'id' | 'name' | 'trip_type'>[],
+  data: ExpenseSnapshot,
+  friendsSummary?: { totalOwedToYouPaise?: number; totalYouOwePaise?: number } | null,
+  userId?: string,
+  phone?: string
+): DirectoryBalanceSummary {
+  const byTripNetPaise: Record<string, number> = {};
+  let toGetPaise = Math.max(0, Math.round(friendsSummary?.totalOwedToYouPaise || 0));
+  let toGivePaise = Math.max(0, Math.round(friendsSummary?.totalYouOwePaise || 0));
+
+  const seenIds = new Set<string>();
+  for (const t of trips) {
+    if (!t?.id || seenIds.has(t.id)) continue;
+    seenIds.add(t.id);
+
+    const kind = ledgerKind(t);
+    if (kind !== 'group' && kind !== 'trip') continue;
+
+    const entry = data[t.id];
+    if (!entry || !entry.members.length || !entry.expenses.length) continue;
+
+    const myMember = resolveExpenseViewer(entry.members, userId, phone);
+    if (!myMember) continue;
+
+    const balances = computeBalances(t.id, entry.members, entry.expenses);
+    const myRow = balances.find(b => b.member_id === myMember.id);
+    const net = Math.round(myRow?.net_balance || 0);
+    if (net === 0) continue;
+
+    byTripNetPaise[t.id] = net;
+    if (net > 0) {
+      toGetPaise += net;
+    } else {
+      toGivePaise += Math.abs(net);
+    }
+  }
+
+  return {
+    byTripNetPaise,
+    toGetPaise,
+    toGivePaise,
+    netPaise: toGetPaise - toGivePaise,
+  };
 }

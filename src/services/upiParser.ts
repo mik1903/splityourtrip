@@ -153,21 +153,32 @@ const FUEL_CATEGORY_REGEX = buildCategoryRegex(FUEL_BRANDS);
 const TRAVEL_CATEGORY_REGEX = buildCategoryRegex(TRAVEL_TICKET_BRANDS);
 const STAY_CATEGORY_REGEX = buildCategoryRegex(STAY_BRANDS);
 
-// Normalize separated currency glyphs. An attached 7 can be part of the price.
+// Normalize separated currency glyphs. An attached 7 or 2 can be part of the price.
 export function normalizeRupeeOcrGlyphs(rawText: string): string {
   if (!rawText) return '';
   let text = rawText;
 
-  // Some OCR engines emit the Rupee glyph twice, as "₹ 7 850". Preserve
-  // comma-formatted genuine amounts ("₹ 7,850") but drop the duplicate 7.
-  text = text.replace(/([₹\u20B9]|rs\.?|inr)[^\S\r\n]*7[^\S\r\n]+([1-9]\d{1,4}(?:\.\d{1,2})?)(?![^\S\r\n]*,[^\S\r\n]*\d)/gi, '$1 $2');
+  // Some OCR engines emit the Rupee glyph twice, as "₹ 7 850" or "₹ 2 500". Preserve
+  // comma-formatted genuine amounts ("₹ 7,850", "₹ 2,500") but drop the duplicate 7/2.
+  text = text.replace(/([₹\u20B9]|rs\.?|inr)[^\S\r\n]*[72][^\S\r\n]+([1-9]\d{1,4}(?:\.\d{1,2})?)(?![^\S\r\n]*,[^\S\r\n]*\d)/gi, '$1 $2');
 
-  // 3. Spaced or punctuated 7 before numbers: "7 100", "7. 100", "7- 100", "7: 250", "7 / 100"
+  // 3. Spaced or punctuated 7 or 2 before numbers: "7 100", "2 500", "7. 100", "2- 100", "7: 250", "7 / 100"
   text = text.replace(
-    /(^|[^0-9₹\u20B9$€£¥\w])7(?!\.\d)[^\S\r\n]*(?:([.\-/:*])[^\S\r\n]*|[^\S\r\n]+)([1-9]\d*(?:\.\d{1,2})?)\b/g,
-    (match, prefix, symbol, num, offset, fullStr) => {
-      const preceding = fullStr.slice(Math.max(0, offset - 12), offset + prefix.length).toLowerCase();
-      if (/\b(?:rs\.?|inr|usd|eur|gbp)[^\S\r\n]*$/i.test(preceding)) {
+    /(^|[^0-9₹\u20B9$€£¥\w])([72])(?!\.\d)[^\S\r\n]*(?:([.\-/:*])[^\S\r\n]*|[^\S\r\n]+)([1-9]\d*(?:\.\d{1,2})?)\b/g,
+    (match, prefix, leadDigit, symbol, num, offset, fullStr) => {
+      const preceding = fullStr.slice(Math.max(0, offset - 16), offset + prefix.length).toLowerCase();
+      if (/\b(?:rs\.?|inr|usd|eur|gbp|qty|quantity|items?|pcs|pieces|table|tbl|counter|pump|room|floor|no\.?|x)\s*$/i.test(preceding)) {
+        return match;
+      }
+      const following = fullStr.slice(offset + match.length, offset + match.length + 18).toLowerCase();
+      // Ignore item qty + unit price rows like "Dosa 2 120.00 240.00" or date/unit suffixes
+      if (
+        (leadDigit === '2' && /^\s+\d/.test(following)) ||
+        /^\s*(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|am|pm|%|items?|pcs|kg|gm|g|ltr|ml)\b/i.test(following)
+      ) {
+        return match;
+      }
+      if (!num.includes('.') && Number(num) >= 2020 && Number(num) <= 2035) {
         return match;
       }
       return `${prefix}₹ ${num}`;
@@ -248,16 +259,16 @@ export const extractAmountCandidatesFromSlice = (
 
   // 9. Normalize OCR misread thousand separators (. or space or apostrophe instead of ,)
   // In INR and USD currency, numbers never have 3 decimal places.
-  // Only treat space/dot as thousand separator if NOT a single '7' followed by 3 digits (which is likely a Rupee misread)
+  // Only treat space/dot as thousand separator if NOT a single '7' or '2' followed by 3 digits (which is likely a Rupee misread)
   norm = norm.replace(/\b(\d{1,2})[.\s'](\d{2})[.\s'](\d{3})(?!\d)/g, '$1,$2,$3');
-  norm = norm.replace(/\b([1-689]\d{0,2}|7\d{1,2})[.\s'](\d{3})(?!\d)/g, '$1,$2');
+  norm = norm.replace(/\b([13-689]\d{0,2}|[27]\d{1,2})[.\s'](\d{3})(?!\d)/g, '$1,$2');
 
   // 10. Remove currency symbols, checkmarks, OCR bullets (·, •, ․), trailing slashes, dashes, colons, and common OCR rupee glitches (?, *, T, F, z, r, >, v, V, £, €, ¥)
   norm = norm
     .replace(/[₹\u20B9$€£¥✓✔·•․\u00B7\u2022\u2024\u2219\u25cf]/g, ' ')
     .replace(/\b(?:rs\.?|inr|inr\.?|rp|usd|eur|gbp)\b/gi, ' ')
-    // Normalize OCR rupee misreads where isolated 7 is followed by space/separator before a number
-    .replace(/(?:^|\s)7(?!\.\d)\s*(?:[.\-/:*]|\s)\s*(?=\d)/g, ' ')
+    // Normalize OCR rupee misreads where isolated 7 or 2 is followed by space/separator before a number
+    .replace(/(?:^|\s)[27](?!\.\d)\s*(?:[.\-/:*]|\s)\s*(?=\d)/g, ' ')
     .replace(/(?:^|\s)[✓✔?*#TFzrt>vV•·․\u00B7\u2022\u2024\u2219\u25cf:\-~'"`]\s*(?=\d)/g, ' ')
     .replace(/[\/\-=:;|]+$/, '')
     .trim();
@@ -373,16 +384,20 @@ export interface RupeeOcrDisambiguation {
   confidence: number;
 }
 
-// A currency prefix, missing comma or familiar denomination alone cannot
-// establish a duplicate glyph. Only correct a contiguous 7 with corroboration.
+// A currency prefix or properly placed comma keeps the number intact unless subtotal math corroborates
+// a duplicate glyph. For unprefixed bare 7xxx/2xxx UPI payment numbers without a comma after the first digit,
+// either correct the obvious >= 1,000 missing-comma glyph misread or flag ambiguity so cloud/Vision can verify.
 export function detectRupeeOcrConfusion(
   amountPaise: number,
   lines: string[],
-  _normalizedText: string,
-  _app?: string
+  normalizedText: string,
+  app?: string
 ): RupeeOcrDisambiguation {
   const digits = String(amountPaise);
-  if (!digits.startsWith('7') || digits.length < 4) return { isMisread: false, confidence: 1 };
+  if ((!digits.startsWith('7') && !digits.startsWith('2')) || digits.length < 4) {
+    return { isMisread: false, confidence: 1 };
+  }
+  const lead = digits[0];
   const alternativePaise = Number(digits.slice(1));
   if (!alternativePaise) return { isMisread: false, confidence: 1 };
 
@@ -398,12 +413,58 @@ export function detectRupeeOcrConfusion(
         due += /discount/i.test(line) ? -adjustment.paise : adjustment.paise;
       }
       if (due === alternativePaise) {
-        return { isMisread: true, correctedPaise: due, alternativePaise: amountPaise,
-          reason: 'Matches the subtotal after adjustments', confidence: 0.98 };
+        return {
+          isMisread: true,
+          correctedPaise: due,
+          alternativePaise: amountPaise,
+          reason: 'Matches the subtotal after adjustments',
+          confidence: 0.98,
+        };
       }
     }
   }
-  return { isMisread: false, alternativePaise, reason: 'Possible rupee symbol OCR confusion', confidence: 0.5 };
+
+  const rupeeVal = amountPaise / 100;
+  const intRupeesStr = String(Math.floor(rupeeVal));
+  const tailInt = intRupeesStr.slice(1);
+  const commaAfterLeadRe = new RegExp(`(?:^|[^\\d])${lead},\\d{3}`);
+  const hasCommaAfterLead = commaAfterLeadRe.test(normalizedText);
+  const escapedTail = tailInt.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const explicitCurrencyBeforeTokenRe = new RegExp(
+    `(?:[₹\\u20B9$€£•·]|\\b(?:rs\\.?|inr))[^\\S\\r\\n]*${lead},?${escapedTail}(?:\\.\\d{1,2})?\\b`,
+    'i'
+  );
+  const hasExplicitCurrency = lines.some(l => explicitCurrencyBeforeTokenRe.test(l));
+
+  if (hasExplicitCurrency || hasCommaAfterLead) {
+    return { isMisread: false, confidence: 1 };
+  }
+
+  const isUpiPayment =
+    Boolean(app && app !== 'unknown') ||
+    /\b(?:google\s*pay|gpay|phonepe|phone\s*pe|paytm|cred|bhim|navi|super\.?money|amazon\s*pay|whatsapp|upi|completed|payment\s*successful|debited|money\s*sent|paid\s*to|payment\s*to|transfer\s*to|paying\s*to|utr|txn\s*id|transaction\s*id)\b/i.test(
+      normalizedText
+    );
+
+  // On Indian UPI payment screenshots, amounts >= 1,000 always use a comma or explicit currency glyph.
+  // An unprefixed 4+ digit amount like 7500 or 2500 (or 71,200 / 21,200) without a comma after the first digit
+  // strongly indicates the ₹ symbol was misread as 7 or 2.
+  if (isUpiPayment && rupeeVal >= 1000 && alternativePaise >= 1000) {
+    return {
+      isMisread: true,
+      correctedPaise: alternativePaise,
+      alternativePaise: amountPaise,
+      reason: `Rupee symbol (₹) likely read as ${lead}`,
+      confidence: 0.78,
+    };
+  }
+
+  return {
+    isMisread: false,
+    alternativePaise,
+    reason: 'Possible rupee symbol OCR confusion',
+    confidence: 0.72,
+  };
 }
 
 /**
@@ -948,6 +1009,7 @@ export function parseUpiReceipt(text: string): ParsedPayment {
     } else if (disambiguation.alternativePaise) {
       alternativeAmountPaise = disambiguation.alternativePaise;
       rupeeOcrReason = disambiguation.reason;
+      amountConfidence = Math.min(amountConfidence, disambiguation.confidence);
     }
   }
 

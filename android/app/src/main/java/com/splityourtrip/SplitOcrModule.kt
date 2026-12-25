@@ -6,7 +6,9 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.media.ExifInterface
 import android.net.Uri
@@ -246,7 +248,18 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
         return sampleSize
     }
 
-    private fun createInputImage(imageUriString: String): InputImage {
+    private data class LoadedInput(
+        val image: InputImage,
+        val uprightBitmap: Bitmap?
+    )
+
+    private fun toUprightBitmap(bitmap: Bitmap, rotation: Int): Bitmap {
+        if (rotation == 0) return bitmap
+        val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }
+
+    private fun createInputImage(imageUriString: String): LoadedInput {
         if (imageUriString.startsWith("content://")) {
             val contentUri = Uri.parse(imageUriString)
             try {
@@ -268,12 +281,13 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
                         null
                     }
                     val rotation = getRotationDegrees(exif)
-                    return InputImage.fromBitmap(bitmap, rotation)
+                    val upright = toUprightBitmap(bitmap, rotation)
+                    return LoadedInput(InputImage.fromBitmap(upright, 0), upright)
                 }
             } catch (_: Exception) {
                 // Fallback to InputImage.fromFilePath below
             }
-            return InputImage.fromFilePath(reactContext, contentUri)
+            return LoadedInput(InputImage.fromFilePath(reactContext, contentUri), null)
         }
 
         // File path or file:// URI
@@ -302,18 +316,199 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
             null
         }
         val rotation = getRotationDegrees(exif)
-        return InputImage.fromBitmap(bitmap, rotation)
+        val upright = toUprightBitmap(bitmap, rotation)
+        return LoadedInput(InputImage.fromBitmap(upright, 0), upright)
+    }
+
+    private fun pixelLuma(argb: Int): Int {
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        return (299 * r + 587 * g + 114 * b) / 1000
+    }
+
+    /**
+     * Visually distinguishes the Indian Rupee glyph (₹) from '7' and '2' using pixel geometry.
+     * ₹ has two horizontal bars (top + upper-mid) separated by a background gap and a narrow tail;
+     * '7' lacks the mid horizontal bar, and '2' has a wide flat horizontal base bar.
+     */
+    private fun isRupeeGlyphBitmap(bitmap: Bitmap?, box: Rect?): Boolean {
+        if (bitmap == null || box == null || bitmap.isRecycled) return false
+        val x0 = box.left.coerceIn(0, bitmap.width)
+        val y0 = box.top.coerceIn(0, bitmap.height)
+        val x1 = box.right.coerceIn(0, bitmap.width)
+        val y1 = box.bottom.coerceIn(0, bitmap.height)
+        val bw = x1 - x0
+        val bh = y1 - y0
+        if (bw < 5 || bh < 8 || bw > 400 || bh > 400) return false
+
+        val mx0 = (x0 - 1).coerceAtLeast(0)
+        val my0 = (y0 - 1).coerceAtLeast(0)
+        val mx1 = (x1 + 1).coerceAtMost(bitmap.width)
+        val my1 = (y1 + 1).coerceAtMost(bitmap.height)
+        val mw = mx1 - mx0
+        val mh = my1 - my0
+        if (mw <= 0 || mh <= 0) return false
+
+        val pixels = IntArray(mw * mh)
+        bitmap.getPixels(pixels, 0, mw, mx0, my0, mw, mh)
+
+        val borderLumas = IntArray(2 * mw + 2 * mh)
+        var bi = 0
+        for (x in 0 until mw) {
+            borderLumas[bi++] = pixelLuma(pixels[x])
+            borderLumas[bi++] = pixelLuma(pixels[(mh - 1) * mw + x])
+        }
+        for (y in 0 until mh) {
+            borderLumas[bi++] = pixelLuma(pixels[y * mw])
+            borderLumas[bi++] = pixelLuma(pixels[y * mw + (mw - 1)])
+        }
+        borderLumas.sort(0, bi)
+        val bgLuma = borderLumas[bi / 2]
+
+        val ox = x0 - mx0
+        val oy = y0 - my0
+        val diffs = IntArray(bw * bh)
+        var maxDiff = 0
+        for (y in 0 until bh) {
+            val rowOff = (oy + y) * mw + ox
+            val dstOff = y * bw
+            for (x in 0 until bw) {
+                val d = Math.abs(pixelLuma(pixels[rowOff + x]) - bgLuma)
+                diffs[dstOff + x] = d
+                if (d > maxDiff) maxDiff = d
+            }
+        }
+        if (maxDiff < 28) return false
+
+        val thr = maxDiff * 0.35
+        var minFx = bw
+        var maxFx = -1
+        var minFy = bh
+        var maxFy = -1
+        for (y in 0 until bh) {
+            val dstOff = y * bw
+            for (x in 0 until bw) {
+                if (diffs[dstOff + x] >= thr) {
+                    if (x < minFx) minFx = x
+                    if (x > maxFx) maxFx = x
+                    if (y < minFy) minFy = y
+                    if (y > maxFy) maxFy = y
+                }
+            }
+        }
+        val cw = maxFx - minFx + 1
+        val ch = maxFy - minFy + 1
+        if (cw < 4 || ch < 7) return false
+
+        val cov = DoubleArray(ch)
+        for (y in 0 until ch) {
+            val dstOff = (minFy + y) * bw
+            var cnt = 0
+            for (x in minFx..maxFx) {
+                if (diffs[dstOff + x] >= thr) cnt++
+            }
+            cov[y] = cnt.toDouble() / cw
+        }
+
+        val tEnd = Math.max(1, (ch * 0.25).toInt())
+        val mStart = ((ch * 0.22).toInt()).coerceAtMost(ch - 1)
+        val mEnd = Math.max(mStart + 1, (ch * 0.58).toInt().coerceAtMost(ch))
+        val bStart = ((ch * 0.78).toInt()).coerceAtMost(ch - 1)
+
+        var topIdx = 0
+        var topC = cov[0]
+        for (i in 1 until tEnd) {
+            if (cov[i] > topC) {
+                topC = cov[i]
+                topIdx = i
+            }
+        }
+
+        var midIdx = mStart
+        var midC = cov[mStart]
+        for (i in (mStart + 1) until mEnd) {
+            if (cov[i] > midC) {
+                midC = cov[i]
+                midIdx = i
+            }
+        }
+
+        var botC = 0.0
+        for (i in bStart until ch) {
+            if (cov[i] > botC) botC = cov[i]
+        }
+
+        var gapC = 1.0
+        if (midIdx > topIdx) {
+            for (i in topIdx..midIdx) {
+                if (cov[i] < gapC) gapC = cov[i]
+            }
+        }
+
+        return topC >= 0.60 && midC >= 0.60 && gapC <= 0.54 && botC <= 0.58
+    }
+
+    private fun reconstructLineText(line: Text.Line, bitmap: Bitmap?): String {
+        val elements = line.elements
+        if (elements.isEmpty()) return line.text
+
+        val sb = StringBuilder()
+        for (i in elements.indices) {
+            if (i > 0) sb.append(' ')
+            val el = elements[i]
+            val t = el.text
+            var replaced: String? = null
+
+            if ((t == "7" || t == "2" || t == "?" || t == "F" || t == "T") &&
+                i + 1 < elements.size &&
+                elements[i + 1].text.firstOrNull()?.isDigit() == true
+            ) {
+                if (isRupeeGlyphBitmap(bitmap, el.boundingBox)) {
+                    replaced = "₹"
+                }
+            } else if ((t == "₹7" || t == "₹2" || t == "\u20B97" || t == "\u20B92") &&
+                i + 1 < elements.size &&
+                elements[i + 1].text.firstOrNull()?.isDigit() == true
+            ) {
+                val syms = el.symbols
+                if (syms.size >= 2 && isRupeeGlyphBitmap(bitmap, syms[1].boundingBox)) {
+                    replaced = "₹"
+                }
+            } else if ((t.startsWith("7") || t.startsWith("2")) &&
+                t.length >= 2 &&
+                Regex("^[72][\\d,]*(?:\\.\\d{1,2})?$").matches(t)
+            ) {
+                val syms = el.symbols
+                if (syms.size >= 2 && (syms[0].text == "7" || syms[0].text == "2") &&
+                    isRupeeGlyphBitmap(bitmap, syms[0].boundingBox)
+                ) {
+                    replaced = "₹ " + t.substring(1).trimStart(',')
+                }
+            } else if (t.length >= 3 && Regex("^[₹\\u20B9][72][\\d,]*(?:\\.\\d{1,2})?$").matches(t)) {
+                val syms = el.symbols
+                if (syms.size >= 3 && (syms[1].text == "7" || syms[1].text == "2") &&
+                    isRupeeGlyphBitmap(bitmap, syms[1].boundingBox)
+                ) {
+                    replaced = "₹ " + t.substring(2).trimStart(',')
+                }
+            }
+
+            sb.append(replaced ?: t)
+        }
+        return sb.toString()
     }
 
     private data class RowCluster(
         val lines: MutableList<Text.Line>,
         var midYSum: Double,
-        var count: Int
+        var count: Int,
+        var maxHeight: Int
     ) {
         val midY: Double get() = midYSum / count
     }
 
-    private fun buildSpatiallyReconstructedText(visionText: Text): String {
+    private fun buildSpatiallyReconstructedText(visionText: Text, bitmap: Bitmap?): String {
         val allLines = mutableListOf<Text.Line>()
         for (block in visionText.textBlocks) {
             allLines.addAll(block.lines)
@@ -337,15 +532,18 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
             }
             val lineMidY = (box.top + box.bottom) / 2.0
             val lineHeight = (box.bottom - box.top).coerceAtLeast(10)
-            val tolerance = lineHeight * 0.45
 
-            val matchingRow = rows.find { row -> Math.abs(lineMidY - row.midY) <= tolerance }
+            val matchingRow = rows.find { row ->
+                val tolerance = Math.max(lineHeight, row.maxHeight) * 0.55
+                Math.abs(lineMidY - row.midY) <= tolerance
+            }
             if (matchingRow != null) {
                 matchingRow.lines.add(line)
                 matchingRow.midYSum += lineMidY
                 matchingRow.count += 1
+                if (lineHeight > matchingRow.maxHeight) matchingRow.maxHeight = lineHeight
             } else {
-                rows.add(RowCluster(mutableListOf(line), lineMidY, 1))
+                rows.add(RowCluster(mutableListOf(line), lineMidY, 1, lineHeight))
             }
         }
 
@@ -354,9 +552,18 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
             if (row.lines.size > 1) {
                 row.lines.sortBy { it.boundingBox?.left ?: 0 }
             }
+            val lineTexts = row.lines.map { reconstructLineText(it, bitmap).trim() }
             for (i in row.lines.indices) {
                 if (i > 0) sb.append("   ")
-                sb.append(row.lines[i].text)
+                var lt = lineTexts[i]
+                if ((lt == "7" || lt == "2" || lt == "?" || lt == "F" || lt == "T") &&
+                    i + 1 < lineTexts.size &&
+                    lineTexts[i + 1].firstOrNull()?.isDigit() == true &&
+                    isRupeeGlyphBitmap(bitmap, row.lines[i].boundingBox)
+                ) {
+                    lt = "₹"
+                }
+                sb.append(lt)
             }
             sb.append('\n')
         }
@@ -377,10 +584,10 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
 
         ocrExecutor.execute {
             try {
-                val image = createInputImage(imageUriString)
-                recognizer.process(image)
+                val loaded = createInputImage(imageUriString)
+                recognizer.process(loaded.image)
                     .addOnSuccessListener { visionText ->
-                        val combinedText = buildSpatiallyReconstructedText(visionText)
+                        val combinedText = buildSpatiallyReconstructedText(visionText, loaded.uprightBitmap)
                         promise.resolve(combinedText)
                     }
                     .addOnFailureListener { exception ->
