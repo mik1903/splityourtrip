@@ -172,6 +172,7 @@ export default function ChatView({
     loadTripDetails,
     subscribeTripRealtime,
     trips,
+    activeTrip,
     members,
     expenses,
     balances,
@@ -524,8 +525,11 @@ export default function ChatView({
   const prevMsgCountRef = useRef(0);
   const [isChatReady, setIsChatReady] = useState(true);
 
-  const currentTrip = trips.find(t => t.id === tripId);
-  const pollFeed=useGroupPollHistory(currentTrip&&ledgerKind(currentTrip)==='group'?tripId:undefined,user?.id);
+  const currentTrip = trips.find(t => t.id === tripId) || (activeTrip?.id === tripId ? activeTrip : undefined);
+  const currentTripKind = currentTrip ? ledgerKind(currentTrip) : (isGroup ? 'group' : 'friend_split');
+  const supportsPolls = isGroup && (currentTripKind === 'group' || currentTripKind === 'trip');
+  const supportsTripPlanning = isGroup && currentTripKind === 'group';
+  const pollFeed = useGroupPollHistory(supportsPolls ? tripId : undefined, user?.id, currentTripKind);
   const userCurrency = currentTrip?.currency || 'INR';
   const tripMembers = useMemo(
     () => members.filter(m => m.trip_id === tripId),
@@ -1248,8 +1252,8 @@ export default function ChatView({
         };
       });
 
-    return [...enrichedMessages, ...missingExpenseMsgs,...pollFeed.messages].sort(
-      (a, b) => new Date(a.created_at || 0).getTime() - new Date(b.created_at || 0).getTime()
+    return [...enrichedMessages, ...missingExpenseMsgs, ...pollFeed.messages].sort(
+      (a, b) => (Date.parse(a.created_at || '') || 0) - (Date.parse(b.created_at || '') || 0)
     );
   }, [
     isGroup,
@@ -1910,16 +1914,11 @@ export default function ChatView({
   const handlePickImage = async () => {
     await dismissAttachmentModalIfOpen();
     try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) {
-        Alert.alert('Permission Required', 'Please enable photo & media permissions in your device settings.');
-        return;
-      }
-
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.All,
         allowsEditing: false,
         quality: 0.8,
+        allowsMultipleSelection: false,
       });
 
       if (!result.canceled && result.assets && result.assets.length > 0) {
@@ -2125,16 +2124,12 @@ export default function ChatView({
 
   const handlePickPaymentScreenshot = async () => {
     try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) {
-        Alert.alert('Permission Required', 'Please enable photo permissions in device settings.');
-        return;
-      }
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: false,
         quality: 0.8,
         base64: true,
+        allowsMultipleSelection: false,
       });
       if (!result.canceled && result.assets && result.assets.length > 0) {
         setPayScreenshotUri(result.assets[0].uri);
@@ -2706,7 +2701,7 @@ export default function ChatView({
 
           {/* Three-Dots Button -> Opens Options Sidebar Drawer */}
           <View style={styles.headerActions}>
-            {currentTrip && ledgerKind(currentTrip)==='group' && (
+            {supportsTripPlanning && (
               <TouchableOpacity accessibilityLabel="Group trips and polls" style={styles.headerIconBtn}
                 onPress={()=>{Keyboard.dismiss();setPlanning('list');setAttachmentModalVisible(true);}}>
                 <Ionicons name="calendar-outline" size={21} color={colors.text}/>
@@ -3056,12 +3051,20 @@ export default function ChatView({
               );
             };
 
-          const poll=pollFeed.byId.get(item.id);
-          if(poll&&pollFeed.me)return wrapWithDateHeader(
-            <GroupPollMessage poll={poll} me={pollFeed.me} members={tripMembers}
-              active={(currentTrip?.status??'active')==='active'} time={formatTime(item.created_at)}
-              submit={pollFeed.submit}/>
-          );
+          const poll = pollFeed.byId.get(item.id);
+          if (poll) {
+            const pollMe = pollFeed.me || myMember?.id || '';
+            return wrapWithDateHeader(
+              <GroupPollMessage
+                poll={poll}
+                me={pollMe}
+                members={tripMembers}
+                active={(currentTrip?.status ?? 'active') === 'active'}
+                time={formatTime(item.created_at)}
+                submit={pollFeed.submit}
+              />
+            );
+          }
 
           // Reliably identify if message was sent by active user
           const isSenderOther = Boolean(
@@ -3660,7 +3663,7 @@ export default function ChatView({
                               <Ionicons name="alert-circle-outline" size={13} color={isDark ? '#FBBF24' : '#D97706'} />
                               <Text style={[styles.disagreeBtnText, { color: isDark ? '#FBBF24' : '#D97706' }]}>Disagree</Text>
                             </TouchableOpacity>
-                          )}
+                          ) : null}
                           <TouchableOpacity
                             style={[styles.viewExpenseBtn, { backgroundColor: colors.primary, minWidth: 76, alignItems: 'center' }]}
                             onPress={() => {
@@ -4885,7 +4888,7 @@ export default function ChatView({
           contentStyle={{flexShrink:1}}
         >
           {planning ? <GroupPlanningPanel id={tripId} compose={planning==='compose'}
-            onPosted={pollFeed.refresh} close={closeAttachments} back={planning==='compose'?()=>setPlanning(undefined):undefined}/> : <>
+            onPosted={pollFeed.onPosted} close={closeAttachments} back={planning==='compose'?()=>setPlanning(undefined):undefined}/> : <>
             <Text style={[styles.attachmentHeader, { color: colors.textSecondary }]}>
               SHARE TO CHAT
             </Text>
@@ -4949,7 +4952,7 @@ export default function ChatView({
                 <Text style={[styles.attachLabel, { color: colors.text }]} numberOfLines={1}>Request Money</Text>
               </TouchableOpacity>
 
-              {currentTrip && ledgerKind(currentTrip)==='group' && (
+              {supportsPolls && (
                 <TouchableOpacity
                   style={styles.attachmentItem}
                   activeOpacity={0.7}

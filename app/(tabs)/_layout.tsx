@@ -35,6 +35,11 @@ export default function TabLayout() {
 function AccountTabs({viewer}:{viewer:string}) {
   const api=React.useMemo(()=>requestApi(viewer),[viewer]);
   const inbox=useInboxData(viewer,api);
+  useEffect(()=>{
+    return useTripStore.subscribe((state,prev)=>{
+      if(state.tripDetailsRevision!==prev.tripDetailsRevision)inbox.invalidate();
+    });
+  },[inbox.invalidate]);
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();

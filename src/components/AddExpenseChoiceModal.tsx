@@ -1,6 +1,6 @@
 import { searchContacts } from '../services/contactSearch';
 import { ledgerKind } from '../services/tripIdentity';
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -50,6 +50,8 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
   const [isProcessing, setIsProcessing] = useState(false);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [showBillScanner, setShowBillScanner] = useState(false);
+  const [isScannerTransitioning, setIsScannerTransitioning] = useState(false);
+  const scannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Inline Add Contact State
   const [showInlineAddContact, setShowInlineAddContact] = useState(false);
@@ -63,6 +65,15 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
 
   const [friendsVisibleCount, setFriendsVisibleCount] = useState(PAGE_SIZE);
   const [loadingMoreFriends, setLoadingMoreFriends] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (scannerTimerRef.current) {
+        clearTimeout(scannerTimerRef.current);
+        scannerTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setTripsVisibleCount(PAGE_SIZE);
@@ -200,10 +211,24 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
   };
 
   const handleScanBill = () => {
+    if (scannerTimerRef.current) clearTimeout(scannerTimerRef.current);
+    setIsScannerTransitioning(true);
     handleClose();
-    setTimeout(() => {
+    scannerTimerRef.current = setTimeout(() => {
+      scannerTimerRef.current = null;
       setShowBillScanner(true);
-    }, 120);
+      setIsScannerTransitioning(false);
+    }, 150);
+  };
+
+  const handleCloseBillScanner = () => {
+    if (scannerTimerRef.current) clearTimeout(scannerTimerRef.current);
+    setIsScannerTransitioning(true);
+    setShowBillScanner(false);
+    scannerTimerRef.current = setTimeout(() => {
+      scannerTimerRef.current = null;
+      setIsScannerTransitioning(false);
+    }, 340);
   };
 
   const handleOpenVoiceExpense = () => {
@@ -213,7 +238,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
     }, 120);
   };
 
-  if (!visible && !showBillScanner) return null;
+  if (!visible && !showBillScanner && !isScannerTransitioning) return null;
 
   return (
     <>
@@ -923,7 +948,7 @@ export default function AddExpenseChoiceModal({ visible, onClose, onOpenSettleUp
       </DraggableBottomSheet>
     <BillScannerModal
       visible={showBillScanner}
-      onClose={() => setShowBillScanner(false)}
+      onClose={handleCloseBillScanner}
     />
     </>
   );

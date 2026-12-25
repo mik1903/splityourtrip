@@ -306,18 +306,14 @@ export default function AddExpenseScreen() {
   // Scan AI Receipt
   const handleScanReceipt = async () => {
     try {
-      const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!permission.granted) {
-        Alert.alert('Permission Needed', 'Photo access is required to scan receipt screenshots.');
-        return;
-      }
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: false,
-        quality: 1.0,
+        quality: 0.85,
+        allowsMultipleSelection: false,
       });
 
-      if (!result.canceled && result.assets && result.assets.length > 0) {
+      if (!result.canceled && result.assets && result.assets.length > 0 && result.assets[0]?.uri) {
         router.push({
           pathname: '/shared-payment',
           params: { imageUri: result.assets[0].uri },

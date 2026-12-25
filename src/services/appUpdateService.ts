@@ -5,12 +5,12 @@ import Constants from 'expo-constants';
 export const CURRENT_APP_VERSION =
   Application.nativeApplicationVersion ||
   Constants.expoConfig?.version ||
-  '1.0.86';
+  '1.0.87';
 export const CURRENT_BUILD_NUMBER = Number(
   Application.nativeBuildVersion ||
   Constants.expoConfig?.android?.versionCode ||
   Constants.expoConfig?.ios?.buildNumber ||
-  86
+  87
 );
 
 export const PLAY_STORE_PACKAGE = 'com.splityourtrip';

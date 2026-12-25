@@ -384,15 +384,11 @@ export default function AddExpenseScreen() {
           text: 'Choose from Gallery',
           onPress: async () => {
             try {
-              const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
-              if (!permission.granted) {
-                Alert.alert('Permission Denied', 'Please allow camera roll access to attach photos or receipts.');
-                return;
-              }
               const result = await ImagePicker.launchImageLibraryAsync({
                 mediaTypes: ImagePicker.MediaTypeOptions.Images,
                 allowsEditing: false,
                 quality: 0.8,
+                allowsMultipleSelection: false,
               });
               if (!result.canceled && result.assets && result.assets.length > 0) {
                 const asset = result.assets[0];

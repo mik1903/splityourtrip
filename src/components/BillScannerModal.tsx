@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   View,
   Text,
@@ -7,33 +7,17 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   Alert,
-  Dimensions,
-  Animated,
   StatusBar,
-  Platform,
+  InteractionManager,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import * as ImagePicker from 'expo-image-picker';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import * as FileSystem from 'expo-file-system';
-import { extractPaymentFromScreenshot, recognizeTextFromImage } from '../services/receiptOcr';
+import { extractPaymentFromScreenshot } from '../services/receiptOcr';
 import { useTheme } from '../theme/useThemeStore';
-import { moderateScale, scaleFont } from '../theme/responsive';
-
-const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
-const SCAN_FRAME_WIDTH = Math.min(SCREEN_WIDTH * 0.82, 330);
-const SCAN_FRAME_HEIGHT = Math.min(SCREEN_WIDTH * 1.05, 420);
-
-function looksLikeReceiptText(text: string): boolean {
-  if (!text || text.trim().length < 18) return false;
-  const normalized = text.toLowerCase();
-  const hasAmount = /(?:₹|rs\.?|inr|\$|€|£)\s*\d[\d,]*(?:\.\d{1,2})?|\b\d{1,5}[.,]\d{2}\b/.test(normalized);
-  const hasReceiptLabel = /\b(total|grand total|amount paid|paid|invoice|receipt|tax|subtotal|bill no|transaction successful|payment successful|payment to)\b/.test(normalized);
-  const meaningfulLines = normalized.split(/\n+/).filter(line => line.trim().length >= 3).length;
-  return hasAmount && hasReceiptLabel && meaningfulLines >= 2;
-}
+import { useResponsive } from '../theme/responsive';
 
 export interface ScannedBillResult {
   amount: string;
@@ -66,113 +50,87 @@ export default function BillScannerModal({
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
+  const { width, height, isSmall, isTablet, scaleFont, moderateScale } = useResponsive();
 
   const [permission, requestPermission] = useCameraPermissions();
   const cameraRef = useRef<CameraView>(null);
+  const pickerInFlightRef = useRef(false);
+  const pendingNavTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [isTorchOn, setIsTorchOn] = useState(false);
   const [facing, setFacing] = useState<'back' | 'front'>('back');
   const [isProcessing, setIsProcessing] = useState(false);
-  const [processingStatus, setProcessingStatus] = useState('Analyzing receipt...');
+  const [isPickerOpen, setIsPickerOpen] = useState(false);
+  const [processingStatus, setProcessingStatus] = useState('Reading receipt...');
   const [qrProcessed, setQrProcessed] = useState(false);
-  const liveScanEnabled = useRef(false);
-  const probeInFlight = useRef(false);
-  const liveScanTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Animated laser line inside the scanner frame
-  const laserAnim = useRef(new Animated.Value(0)).current;
+  const frameWidth = Math.round(
+    Math.min(width * (isSmall ? 0.84 : 0.80), isTablet ? 400 : 330)
+  );
+  const frameHeight = Math.round(
+    Math.min(height * (isSmall ? 0.42 : 0.46), frameWidth * 1.24)
+  );
+  const shutterSize = isSmall ? 70 : 78;
+  const shutterInnerSize = isSmall ? 54 : 62;
+  const sideBtnSize = isSmall ? 44 : 48;
+
+  const uiPalette = useMemo(
+    () => ({
+      cameraBg: '#0E1116',
+      chromeGlass: 'rgba(30, 34, 40, 0.82)',
+      chromeGlassStrong: 'rgba(20, 23, 28, 0.90)',
+      chromeBorder: 'rgba(232, 236, 242, 0.22)',
+      silver: colors.silver || '#E8ECF2',
+      silverMuted: 'rgba(232, 236, 242, 0.30)',
+      accentRed: colors.textOnSilver || '#B5504F',
+      primaryBtnBg: isDark ? colors.silver || '#E8ECF2' : colors.primary || '#2B2F36',
+      primaryBtnText: isDark ? colors.textOnSilver || '#B5504F' : '#FFFFFF',
+    }),
+    [colors, isDark]
+  );
 
   useEffect(() => {
     if (visible) {
       setQrProcessed(false);
-      liveScanEnabled.current = true;
-      probeInFlight.current = false;
-      if (liveScanTimer.current) clearTimeout(liveScanTimer.current);
-      // Auto-request camera permission if not granted
-      if (!permission?.granted) {
+      if (pendingNavTimerRef.current) {
+        clearTimeout(pendingNavTimerRef.current);
+        pendingNavTimerRef.current = null;
+      }
+      // Only request camera permission once if it can still be prompted
+      if (permission && !permission.granted && permission.canAskAgain) {
         requestPermission().catch(() => {});
       }
-
-      // Start continuous scanning laser animation
-      const loop = Animated.loop(
-        Animated.sequence([
-          Animated.timing(laserAnim, {
-            toValue: SCAN_FRAME_HEIGHT - 6,
-            duration: 1800,
-            useNativeDriver: true,
-          }),
-          Animated.timing(laserAnim, {
-            toValue: 6,
-            duration: 1800,
-            useNativeDriver: true,
-          }),
-        ])
-      );
-      loop.start();
-      return () => loop.stop();
     } else {
       setIsTorchOn(false);
       setIsProcessing(false);
-      liveScanEnabled.current = false;
-      probeInFlight.current = false;
-      if (liveScanTimer.current) clearTimeout(liveScanTimer.current);
-      liveScanTimer.current = null;
+      setIsPickerOpen(false);
+      pickerInFlightRef.current = false;
     }
-  }, [visible, permission?.granted]);
+  }, [visible, permission?.granted, permission?.canAskAgain]);
 
-  const scheduleLiveProbe = (delay = 1200) => {
-    if (!visible || !liveScanEnabled.current || liveScanTimer.current) return;
-    liveScanTimer.current = setTimeout(() => {
-      liveScanTimer.current = null;
-      void inspectPreviewFrame();
-    }, delay);
-  };
-
-  // Read low-resolution preview samples first; only take the full scan photo after
-  // receipt-like text is found. The regular shutter remains available at any time.
-  const inspectPreviewFrame = async () => {
-    if (!visible || !liveScanEnabled.current || probeInFlight.current || isProcessing) return;
-    const camera = cameraRef.current;
-    if (!camera) return scheduleLiveProbe();
-    probeInFlight.current = true;
-    let probeUri: string | undefined;
-    try {
-      const probe = await camera.takePictureAsync({ quality: 0.18, skipProcessing: true });
-      probeUri = probe?.uri;
-      if (probeUri) {
-        const text = await recognizeTextFromImage(probeUri, { localOnly: true });
-        if (looksLikeReceiptText(text)) {
-          liveScanEnabled.current = false;
-          setProcessingStatus('Receipt found — capturing and reading details...');
-          liveScanTimer.current = setTimeout(() => {
-            liveScanTimer.current = null;
-            if (visible) void handleCapturePhoto();
-          }, 350);
-          return;
-        }
-      }
-    } catch (error) {
-      console.log('[BillScanner] Live receipt detection probe failed:', error);
-    } finally {
-      if (probeUri) {
-        try { await FileSystem.deleteAsync(probeUri, { idempotent: true }); } catch {}
-      }
-      probeInFlight.current = false;
+  const closeAndNavigateToSharedPayment = (params: Record<string, string>) => {
+    onClose();
+    if (pendingNavTimerRef.current) {
+      clearTimeout(pendingNavTimerRef.current);
     }
-    scheduleLiveProbe(1800);
+    // Wait for Android/iOS Modal dismissal animation so router.push is never dropped;
+    // intentionally not cleared on modal unmount so navigation still completes cleanly.
+    InteractionManager.runAfterInteractions(() => {
+      pendingNavTimerRef.current = setTimeout(() => {
+        pendingNavTimerRef.current = null;
+        router.push({
+          pathname: '/shared-payment',
+          params,
+        });
+      }, 220);
+    });
   };
 
-  const handleCameraReady = () => {
-    if (!visible || !liveScanEnabled.current) return;
-    setProcessingStatus('Looking for a bill in the camera view...');
-    scheduleLiveProbe(700);
-  };
-
-  // Process the captured or selected image URI through AI OCR
+  // Process the captured or selected image URI through OCR
   const processImageUri = async (uri: string) => {
     try {
       setIsProcessing(true);
-      setProcessingStatus('✨ AI Reading Bill / Payment...');
+      setProcessingStatus('Reading receipt & payment details...');
 
       const { parsed } = await extractPaymentFromScreenshot(uri);
 
@@ -209,29 +167,23 @@ export default function BillScannerModal({
         onScanComplete(result);
         onClose();
       } else {
-        // Global mode: Close scanner and navigate to /shared-payment with pre-extracted data
-        onClose();
-        setTimeout(() => {
-          router.push({
-            pathname: '/shared-payment',
-            params: {
-              imageUri: uri,
-              amount: result.amount,
-              description: result.description,
-              category: result.category,
-              receiverName: parsed.receiverName || '',
-              detectedApp: result.detectedApp,
-              upiTxnId: result.upiTxnId,
-              ocrAttempted: '1',
-            },
-          });
-        }, 50);
+        // Global mode: close scanner and open /shared-payment after Modal teardown completes
+        closeAndNavigateToSharedPayment({
+          imageUri: uri,
+          amount: result.amount,
+          description: result.description,
+          category: result.category,
+          receiverName: parsed.receiverName || '',
+          detectedApp: result.detectedApp,
+          upiTxnId: result.upiTxnId,
+          ocrAttempted: '1',
+        });
       }
     } catch (e: any) {
       console.log('Error scanning image:', e);
       Alert.alert(
         'Scan Notice',
-        'Image captured, but text was not clearly detected. You can still adjust details in the form.',
+        'Image selected, but text was not clearly detected. You can still enter details on the next screen.',
         [
           {
             text: 'Continue',
@@ -249,13 +201,10 @@ export default function BillScannerModal({
                 onScanComplete(fallbackResult);
                 onClose();
               } else {
-                onClose();
-                setTimeout(() => {
-                  router.push({
-                    pathname: '/shared-payment',
-                    params: { imageUri: uri },
-                  });
-                }, 120);
+                closeAndNavigateToSharedPayment({
+                  imageUri: uri,
+                  ocrAttempted: '1',
+                });
               }
             },
           },
@@ -267,15 +216,12 @@ export default function BillScannerModal({
     }
   };
 
-  // Shutter tap: Capture photo with live camera
+  // Manual shutter click: Capture photo with live camera
   const handleCapturePhoto = async () => {
-    if (isProcessing) return;
-    liveScanEnabled.current = false;
-    if (liveScanTimer.current) clearTimeout(liveScanTimer.current);
-    liveScanTimer.current = null;
+    if (isProcessing || pickerInFlightRef.current) return;
     try {
       setIsProcessing(true);
-      setProcessingStatus('Capturing image...');
+      setProcessingStatus('Capturing bill photo...');
 
       if (cameraRef.current) {
         const photo = await cameraRef.current.takePictureAsync({
@@ -292,10 +238,10 @@ export default function BillScannerModal({
       const result = await ImagePicker.launchCameraAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: false,
-        quality: 1,
+        quality: 0.85,
       });
 
-      if (!result.canceled && result.assets && result.assets.length > 0) {
+      if (!result.canceled && result.assets && result.assets.length > 0 && result.assets[0]?.uri) {
         await processImageUri(result.assets[0].uri);
       }
     } catch (e: any) {
@@ -304,7 +250,7 @@ export default function BillScannerModal({
         'Camera Notice',
         'Could not capture from camera directly. You can pick the bill photo from your gallery.',
         [
-          { text: 'Open Gallery', onPress: handleSelectFromGallery },
+          { text: 'Open Gallery', onPress: () => void handleSelectFromGallery() },
           { text: 'Cancel', style: 'cancel' },
         ]
       );
@@ -313,42 +259,44 @@ export default function BillScannerModal({
     }
   };
 
-  // Pick payment screenshot or bill from device gallery
+  // Pick payment screenshot or bill from device gallery using system Photo Picker (zero permission prompt needed)
   const handleSelectFromGallery = async () => {
-    if (isProcessing) return;
+    if (isProcessing || pickerInFlightRef.current) return;
+    pickerInFlightRef.current = true;
+    setIsPickerOpen(true);
     try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) {
-        Alert.alert(
-          'Photo Access Needed',
-          'Please allow photo library access to pick bills or screenshots from your device.'
-        );
-        return;
-      }
-
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ImagePicker.MediaTypeOptions.Images,
         allowsEditing: false,
-        quality: 1,
+        quality: 0.85,
+        allowsMultipleSelection: false,
       });
 
-      if (!result.canceled && result.assets && result.assets.length > 0) {
-        await processImageUri(result.assets[0].uri);
+      const pickedUri =
+        !result.canceled && result.assets && result.assets.length > 0 ? result.assets[0]?.uri : null;
+
+      if (pickedUri) {
+        setIsProcessing(true);
+        setProcessingStatus('Scanning selected photo...');
+        await processImageUri(pickedUri);
       }
     } catch (e: any) {
       Alert.alert('Gallery Error', e?.message || 'Could not select photo.');
+    } finally {
+      pickerInFlightRef.current = false;
+      setIsPickerOpen(false);
     }
   };
 
-  // Live Barcode / UPI QR Code Detection
+  // Hardware Barcode / UPI QR Code Detection (does not capture image files)
   const handleBarcodeScanned = async (scanningResult: { data: string }) => {
-    if (qrProcessed || isProcessing) return;
+    if (qrProcessed || isProcessing || isPickerOpen) return;
     const data = scanningResult.data;
     if (data && (data.startsWith('upi://pay') || data.startsWith('upi://'))) {
       setQrProcessed(true);
       try {
         setIsProcessing(true);
-        setProcessingStatus('✨ Detected UPI QR Code...');
+        setProcessingStatus('Detected UPI QR Code...');
 
         const queryPart = data.includes('?') ? data.split('?')[1] : '';
         const searchParams = new URLSearchParams(queryPart);
@@ -363,6 +311,7 @@ export default function BillScannerModal({
           paymentMode: 'upi',
           upiTxnId: pa,
           detectedApp: 'UPI QR',
+          receiverName: pn || undefined,
           imageUri: '',
         };
 
@@ -370,18 +319,15 @@ export default function BillScannerModal({
           onScanComplete(result);
           onClose();
         } else {
-          onClose();
-          setTimeout(() => {
-            router.push({
-              pathname: '/shared-payment',
-              params: {
-                amount: am,
-                description: result.description,
-                receiverName: pn,
-                upiId: pa,
-              },
-            });
-          }, 120);
+          closeAndNavigateToSharedPayment({
+            amount: am,
+            description: result.description,
+            category: result.category,
+            receiverName: pn,
+            upiTxnId: pa,
+            detectedApp: 'UPI QR',
+            ocrAttempted: '1',
+          });
         }
       } catch (err) {
         console.log('Error parsing UPI QR:', err);
@@ -392,164 +338,383 @@ export default function BillScannerModal({
     }
   };
 
-  if (!visible) return null;
-
   const hasPermission = Boolean(permission?.granted);
+  const canRenderCamera = visible && hasPermission && !isPickerOpen;
 
   return (
     <Modal
       visible={visible}
       animationType="slide"
       presentationStyle="fullScreen"
+      statusBarTranslucent
       onRequestClose={onClose}
     >
-      <View style={styles.container}>
-        <StatusBar barStyle="light-content" backgroundColor="#000000" />
+      <View style={[styles.container, { backgroundColor: hasPermission ? uiPalette.cameraBg : colors.background }]}>
+        {visible && (
+          <StatusBar
+            barStyle={hasPermission || isDark ? 'light-content' : 'dark-content'}
+            backgroundColor={hasPermission ? uiPalette.cameraBg : colors.background}
+          />
+        )}
 
-        {/* 1. Live Camera View */}
-        {hasPermission ? (
+        {/* 1. Live Camera View (pauses cleanly while gallery sheet opens or modal is hidden) */}
+        {canRenderCamera ? (
           <CameraView
             ref={cameraRef}
             style={StyleSheet.absoluteFillObject}
             facing={facing}
-            onCameraReady={handleCameraReady}
             enableTorch={isTorchOn}
             barcodeScannerSettings={{
               barcodeTypes: ['qr'],
             }}
-            onBarcodeScanned={handleBarcodeScanned}
+            onBarcodeScanned={isProcessing ? undefined : handleBarcodeScanned}
           />
+        ) : hasPermission ? (
+          <View style={[StyleSheet.absoluteFillObject, { backgroundColor: uiPalette.cameraBg }]} />
         ) : (
-          <View style={[StyleSheet.absoluteFillObject, styles.noPermissionContainer]}>
-            <View style={styles.noPermissionCard}>
-              <View style={styles.noPermissionIconCircle}>
-                <Ionicons name="camera-outline" size={38} color="#EAB308" />
+          <View
+            style={[
+              StyleSheet.absoluteFillObject,
+              styles.noPermissionContainer,
+              { backgroundColor: colors.background },
+            ]}
+          >
+            <View
+              style={[
+                styles.noPermissionCard,
+                {
+                  backgroundColor: colors.card,
+                  borderColor: colors.border,
+                  maxWidth: isTablet ? 420 : 350,
+                },
+              ]}
+            >
+              <View
+                style={[
+                  styles.noPermissionIconCircle,
+                  {
+                    backgroundColor: colors.silverBg,
+                    borderColor: colors.border,
+                  },
+                ]}
+              >
+                <Ionicons name="camera-outline" size={34} color={colors.textOnSilver} />
               </View>
-              <Text style={styles.noPermissionTitle}>Camera Permission Required</Text>
-              <Text style={styles.noPermissionText}>
-                Allow camera access to scan physical bills, restaurant receipts, and payment QR codes live.
+              <Text
+                style={[
+                  styles.noPermissionTitle,
+                  { color: colors.text, fontSize: scaleFont(18) },
+                ]}
+              >
+                Camera Access Required
+              </Text>
+              <Text
+                style={[
+                  styles.noPermissionText,
+                  { color: colors.textSecondary, fontSize: scaleFont(13) },
+                ]}
+              >
+                Allow camera access to capture bills and scan UPI QR codes, or pick a payment screenshot directly from your gallery.
               </Text>
               <TouchableOpacity
-                style={styles.permissionActionBtn}
+                style={[
+                  styles.permissionActionBtn,
+                  { backgroundColor: uiPalette.primaryBtnBg },
+                ]}
                 onPress={() => requestPermission()}
+                activeOpacity={0.82}
               >
-                <Text style={styles.permissionActionBtnText}>Allow Camera Access</Text>
+                <Text
+                  style={[
+                    styles.permissionActionBtnText,
+                    { color: uiPalette.primaryBtnText, fontSize: scaleFont(14) },
+                  ]}
+                >
+                  Allow Camera Access
+                </Text>
               </TouchableOpacity>
               <TouchableOpacity
-                style={styles.permissionGalleryBtn}
+                style={[
+                  styles.permissionGalleryBtn,
+                  {
+                    backgroundColor: colors.cardSecondary,
+                    borderColor: colors.border,
+                  },
+                ]}
                 onPress={handleSelectFromGallery}
+                activeOpacity={0.8}
               >
-                <Ionicons name="images-outline" size={18} color="#FFFFFF" />
-                <Text style={styles.permissionGalleryBtnText}>Choose from Gallery Instead</Text>
+                <Ionicons name="images-outline" size={18} color={colors.text} />
+                <Text
+                  style={[
+                    styles.permissionGalleryBtnText,
+                    { color: colors.text, fontSize: scaleFont(13) },
+                  ]}
+                >
+                  Choose from Gallery
+                </Text>
               </TouchableOpacity>
             </View>
           </View>
         )}
 
         {/* 2. Top Bar (Close, Title Badge, Torch) */}
-        <View style={[styles.topBar, { paddingTop: Math.max(insets.top, 16) + 8 }]}>
-          <TouchableOpacity
-            style={styles.topIconBtn}
-            onPress={onClose}
-            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-          >
-            <Ionicons name="close" size={24} color="#FFFFFF" />
-          </TouchableOpacity>
-
-          <View style={styles.topBadge}>
-            <Ionicons name="sparkles" size={14} color="#EAB308" />
-            <Text style={styles.topBadgeText}>AI SCANNER</Text>
-          </View>
-
-          <TouchableOpacity
-            style={[styles.topIconBtn, isTorchOn && styles.topIconBtnActive]}
-            onPress={() => setIsTorchOn(prev => !prev)}
-            hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-          >
-            <Ionicons
-              name={isTorchOn ? 'flash' : 'flash-outline'}
-              size={22}
-              color={isTorchOn ? '#EAB308' : '#FFFFFF'}
-            />
-          </TouchableOpacity>
-        </View>
-
-        {/* 3. Center Scanner Viewfinder with Animated Laser */}
-        <View style={styles.viewfinderContainer} pointerEvents="none">
-          <View style={styles.scanReticle}>
-            {/* 4 Corner Bracket Accents (Google Pay style) */}
-            <View style={[styles.cornerBracket, styles.bracketTopLeft]} />
-            <View style={[styles.cornerBracket, styles.bracketTopRight]} />
-            <View style={[styles.cornerBracket, styles.bracketBottomLeft]} />
-            <View style={[styles.cornerBracket, styles.bracketBottomRight]} />
-
-            {/* Sweeping Laser Line */}
-            <Animated.View
+        <View
+          style={[
+            styles.topBarWrapper,
+            { paddingTop: Math.max(insets.top, 14) + 8 },
+          ]}
+        >
+          <View style={[styles.topBar, { maxWidth: 640 }]}>
+            <TouchableOpacity
               style={[
-                styles.laserBeam,
+                styles.topIconBtn,
                 {
-                  transform: [{ translateY: laserAnim }],
+                  backgroundColor: uiPalette.chromeGlass,
+                  borderColor: uiPalette.chromeBorder,
                 },
               ]}
-            />
-          </View>
+              onPress={onClose}
+              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+              activeOpacity={0.78}
+            >
+              <Ionicons name="close" size={22} color={uiPalette.silver} />
+            </TouchableOpacity>
 
-          {/* User Guide Pill */}
-          <View style={styles.guidePill}>
-            <Ionicons name="scan-outline" size={15} color="#EAB308" />
-            <Text style={styles.guidePillText}>
-              Hold the bill in view; it will capture when recognized, or tap scan
-            </Text>
+            <View
+              style={[
+                styles.topBadge,
+                {
+                  backgroundColor: uiPalette.chromeGlass,
+                  borderColor: uiPalette.chromeBorder,
+                },
+              ]}
+            >
+              <Ionicons name="receipt-outline" size={14} color={uiPalette.accentRed} />
+              <Text
+                style={[styles.topBadgeText, { color: uiPalette.silver, fontSize: scaleFont(11) }]}
+                numberOfLines={1}
+              >
+                BILL & QR SCANNER
+              </Text>
+            </View>
+
+            <TouchableOpacity
+              style={[
+                styles.topIconBtn,
+                {
+                  backgroundColor: isTorchOn ? uiPalette.silver : uiPalette.chromeGlass,
+                  borderColor: isTorchOn ? uiPalette.silver : uiPalette.chromeBorder,
+                },
+              ]}
+              onPress={() => setIsTorchOn(prev => !prev)}
+              disabled={!hasPermission}
+              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+              activeOpacity={0.78}
+            >
+              <Ionicons
+                name={isTorchOn ? 'flash' : 'flash-outline'}
+                size={20}
+                color={isTorchOn ? uiPalette.accentRed : uiPalette.silver}
+              />
+            </TouchableOpacity>
           </View>
         </View>
 
-        {/* 4. Bottom Controls (Gallery Button, Rescan Button, Flip Camera) */}
-        <View style={[styles.bottomBar, { paddingBottom: Math.max(insets.bottom, 20) + 14 }]}>
-          {/* Gallery Picker Button */}
-          <TouchableOpacity
-            style={styles.sideControlBtn}
-            onPress={handleSelectFromGallery}
-            activeOpacity={0.75}
-          >
-            <View style={styles.sideIconCircle}>
-              <Ionicons name="images" size={22} color="#FFFFFF" />
+        {/* 3. Center Scanner Viewfinder (only when camera active) */}
+        {hasPermission && (
+          <View style={styles.viewfinderContainer} pointerEvents="none">
+            <View
+              style={[
+                styles.scanReticle,
+                {
+                  width: frameWidth,
+                  height: frameHeight,
+                  borderColor: uiPalette.silverMuted,
+                },
+              ]}
+            >
+              <View style={[styles.cornerBracket, styles.bracketTopLeft, { borderColor: uiPalette.silver }]} />
+              <View style={[styles.cornerBracket, styles.bracketTopRight, { borderColor: uiPalette.silver }]} />
+              <View style={[styles.cornerBracket, styles.bracketBottomLeft, { borderColor: uiPalette.silver }]} />
+              <View style={[styles.cornerBracket, styles.bracketBottomRight, { borderColor: uiPalette.silver }]} />
             </View>
-            <Text style={styles.sideControlText}>Gallery</Text>
-          </TouchableOpacity>
 
-          {/* Manual retry remains available if the automatic scan misses. */}
-          <TouchableOpacity
-            style={styles.shutterOuter}
-            onPress={handleCapturePhoto}
-            activeOpacity={0.75}
-            disabled={isProcessing}
-          >
-            <View style={styles.shutterInner}>
-              <Ionicons name="scan" size={26} color="#000000" />
+            {/* User Guide Pill */}
+            <View
+              style={[
+                styles.guidePill,
+                {
+                  maxWidth: frameWidth + 24,
+                  backgroundColor: uiPalette.chromeGlass,
+                  borderColor: uiPalette.chromeBorder,
+                },
+              ]}
+            >
+              <Ionicons name="camera-outline" size={14} color={uiPalette.silver} />
+              <Text
+                style={[styles.guidePillText, { color: uiPalette.silver, fontSize: scaleFont(12) }]}
+              >
+                Align bill or UPI QR in frame, then tap Capture
+              </Text>
             </View>
-          </TouchableOpacity>
+          </View>
+        )}
 
-          {/* Flip Camera Button */}
-          <TouchableOpacity
-            style={styles.sideControlBtn}
-            onPress={() => setFacing(prev => (prev === 'back' ? 'front' : 'back'))}
-            activeOpacity={0.75}
-          >
-            <View style={styles.sideIconCircle}>
-              <Ionicons name="camera-reverse-outline" size={23} color="#FFFFFF" />
-            </View>
-            <Text style={styles.sideControlText}>Flip</Text>
-          </TouchableOpacity>
+        {/* 4. Bottom Controls (Gallery, Manual Capture Shutter, Flip) */}
+        <View
+          style={[
+            styles.bottomBarContainer,
+            {
+              backgroundColor: uiPalette.chromeGlassStrong,
+              borderTopColor: uiPalette.chromeBorder,
+              paddingBottom: Math.max(insets.bottom, 16) + 12,
+              paddingTop: moderateScale(14),
+            },
+          ]}
+        >
+          <View style={[styles.bottomBar, { maxWidth: 520 }]}>
+            {/* Gallery Picker Button */}
+            <TouchableOpacity
+              style={styles.sideControlBtn}
+              onPress={handleSelectFromGallery}
+              activeOpacity={0.75}
+              disabled={isProcessing}
+            >
+              <View
+                style={[
+                  styles.sideIconCircle,
+                  {
+                    width: sideBtnSize,
+                    height: sideBtnSize,
+                    borderRadius: sideBtnSize / 2,
+                    backgroundColor: 'rgba(232, 236, 242, 0.12)',
+                    borderColor: uiPalette.chromeBorder,
+                  },
+                ]}
+              >
+                <Ionicons name="images-outline" size={21} color={uiPalette.silver} />
+              </View>
+              <Text
+                style={[styles.sideControlText, { color: uiPalette.silver, fontSize: scaleFont(11) }]}
+                numberOfLines={1}
+              >
+                Gallery
+              </Text>
+            </TouchableOpacity>
+
+            {/* Manual Shutter Button (Signature Moonlight Silver + Dull Red CTA) */}
+            <TouchableOpacity
+              style={styles.shutterColumn}
+              onPress={handleCapturePhoto}
+              activeOpacity={0.78}
+              disabled={isProcessing || !hasPermission}
+            >
+              <View
+                style={[
+                  styles.shutterOuter,
+                  {
+                    width: shutterSize,
+                    height: shutterSize,
+                    borderRadius: shutterSize / 2,
+                    borderColor: uiPalette.silver,
+                    opacity: hasPermission ? 1 : 0.45,
+                  },
+                ]}
+              >
+                <View
+                  style={[
+                    styles.shutterInner,
+                    {
+                      width: shutterInnerSize,
+                      height: shutterInnerSize,
+                      borderRadius: shutterInnerSize / 2,
+                      backgroundColor: uiPalette.silver,
+                    },
+                  ]}
+                >
+                  <Ionicons name="camera" size={isSmall ? 24 : 28} color={uiPalette.accentRed} />
+                </View>
+              </View>
+              <Text
+                style={[
+                  styles.shutterLabel,
+                  { color: uiPalette.silver, fontSize: scaleFont(11) },
+                ]}
+                numberOfLines={1}
+              >
+                Capture
+              </Text>
+            </TouchableOpacity>
+
+            {/* Flip Camera Button */}
+            <TouchableOpacity
+              style={styles.sideControlBtn}
+              onPress={() => setFacing(prev => (prev === 'back' ? 'front' : 'back'))}
+              activeOpacity={0.75}
+              disabled={!hasPermission || isProcessing}
+            >
+              <View
+                style={[
+                  styles.sideIconCircle,
+                  {
+                    width: sideBtnSize,
+                    height: sideBtnSize,
+                    borderRadius: sideBtnSize / 2,
+                    backgroundColor: 'rgba(232, 236, 242, 0.12)',
+                    borderColor: uiPalette.chromeBorder,
+                    opacity: hasPermission ? 1 : 0.45,
+                  },
+                ]}
+              >
+                <Ionicons name="camera-reverse-outline" size={22} color={uiPalette.silver} />
+              </View>
+              <Text
+                style={[styles.sideControlText, { color: uiPalette.silver, fontSize: scaleFont(11) }]}
+                numberOfLines={1}
+              >
+                Flip
+              </Text>
+            </TouchableOpacity>
+          </View>
         </View>
 
-        {/* 5. Fullscreen AI Processing Overlay */}
+        {/* 5. Fullscreen OCR Processing Overlay */}
         {isProcessing && (
           <View style={styles.processingOverlay}>
-            <View style={styles.processingCard}>
-              <ActivityIndicator size="large" color="#EAB308" />
-              <Text style={styles.processingTitle}>{processingStatus}</Text>
-              <Text style={styles.processingSubtitle}>
-                Extracting amount, merchant & category automatically...
+            <View
+              style={[
+                styles.processingCard,
+                {
+                  backgroundColor: colors.card,
+                  borderColor: colors.border,
+                  maxWidth: isTablet ? 360 : 310,
+                },
+              ]}
+            >
+              <View
+                style={[
+                  styles.processingSpinnerWrap,
+                  { backgroundColor: colors.silverBg, borderColor: colors.border },
+                ]}
+              >
+                <ActivityIndicator size="large" color={colors.textOnSilver} />
+              </View>
+              <Text
+                style={[
+                  styles.processingTitle,
+                  { color: colors.text, fontSize: scaleFont(16) },
+                ]}
+              >
+                {processingStatus}
+              </Text>
+              <Text
+                style={[
+                  styles.processingSubtitle,
+                  { color: colors.textSecondary, fontSize: scaleFont(12) },
+                ]}
+              >
+                Extracting amount, merchant & category...
               </Text>
             </View>
           </View>
@@ -562,64 +727,53 @@ export default function BillScannerModal({
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#000000',
   },
-  topBar: {
+  topBarWrapper: {
     position: 'absolute',
     top: 0,
     left: 0,
     right: 0,
     zIndex: 20,
+    paddingHorizontal: 18,
+    alignItems: 'center',
+  },
+  topBar: {
+    width: '100%',
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 20,
-    paddingBottom: 14,
   },
   topIconBtn: {
     width: 42,
     height: 42,
     borderRadius: 21,
-    backgroundColor: 'rgba(0, 0, 0, 0.45)',
     justifyContent: 'center',
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.18)',
-  },
-  topIconBtnActive: {
-    backgroundColor: 'rgba(234, 179, 8, 0.25)',
-    borderColor: '#EAB308',
   },
   topBadge: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
     paddingHorizontal: 14,
-    paddingVertical: 7,
-    borderRadius: 20,
-    backgroundColor: 'rgba(0, 0, 0, 0.65)',
+    paddingVertical: 8,
+    borderRadius: 999,
     borderWidth: 1,
-    borderColor: 'rgba(234, 179, 8, 0.4)',
   },
   topBadgeText: {
-    color: '#FFFFFF',
-    fontSize: scaleFont(12),
-    fontWeight: '800',
-    letterSpacing: 0.8,
+    fontWeight: '700',
+    letterSpacing: 0.9,
   },
   viewfinderContainer: {
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
     zIndex: 10,
+    paddingBottom: 42,
   },
   scanReticle: {
-    width: SCAN_FRAME_WIDTH,
-    height: SCAN_FRAME_HEIGHT,
-    borderRadius: 20,
+    borderRadius: 22,
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.25)',
-    overflow: 'hidden',
     position: 'relative',
     backgroundColor: 'transparent',
   },
@@ -627,157 +781,127 @@ const styles = StyleSheet.create({
     position: 'absolute',
     width: 28,
     height: 28,
-    borderColor: '#EAB308',
   },
   bracketTopLeft: {
-    top: 0,
-    left: 0,
-    borderTopWidth: 4,
-    borderLeftWidth: 4,
-    borderTopLeftRadius: 18,
+    top: -1,
+    left: -1,
+    borderTopWidth: 3.5,
+    borderLeftWidth: 3.5,
+    borderTopLeftRadius: 20,
   },
   bracketTopRight: {
-    top: 0,
-    right: 0,
-    borderTopWidth: 4,
-    borderRightWidth: 4,
-    borderTopRightRadius: 18,
+    top: -1,
+    right: -1,
+    borderTopWidth: 3.5,
+    borderRightWidth: 3.5,
+    borderTopRightRadius: 20,
   },
   bracketBottomLeft: {
-    bottom: 0,
-    left: 0,
-    borderBottomWidth: 4,
-    borderLeftWidth: 4,
-    borderBottomLeftRadius: 18,
+    bottom: -1,
+    left: -1,
+    borderBottomWidth: 3.5,
+    borderLeftWidth: 3.5,
+    borderBottomLeftRadius: 20,
   },
   bracketBottomRight: {
-    bottom: 0,
-    right: 0,
-    borderBottomWidth: 4,
-    borderRightWidth: 4,
-    borderBottomRightRadius: 18,
-  },
-  laserBeam: {
-    position: 'absolute',
-    left: 8,
-    right: 8,
-    height: 3,
-    backgroundColor: '#EAB308',
-    borderRadius: 2,
-    shadowColor: '#EAB308',
-    shadowOffset: { width: 0, height: 0 },
-    shadowOpacity: 0.9,
-    shadowRadius: 8,
-    elevation: 6,
+    bottom: -1,
+    right: -1,
+    borderBottomWidth: 3.5,
+    borderRightWidth: 3.5,
+    borderBottomRightRadius: 20,
   },
   guidePill: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: 6,
-    marginTop: 20,
-    paddingHorizontal: 16,
+    marginTop: 18,
+    paddingHorizontal: 14,
     paddingVertical: 8,
-    borderRadius: 20,
-    backgroundColor: 'rgba(0, 0, 0, 0.65)',
+    borderRadius: 999,
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.15)',
   },
   guidePillText: {
-    color: '#FFFFFF',
-    fontSize: scaleFont(12),
     fontWeight: '600',
+    flexShrink: 1,
+    textAlign: 'center',
   },
-  bottomBar: {
+  bottomBarContainer: {
     position: 'absolute',
     bottom: 0,
     left: 0,
     right: 0,
     zIndex: 20,
-    flexDirection: 'row',
+    borderTopWidth: 1,
+    paddingHorizontal: 20,
     alignItems: 'center',
+  },
+  bottomBar: {
+    width: '100%',
+    flexDirection: 'row',
+    alignItems: 'flex-end',
     justifyContent: 'space-around',
-    paddingHorizontal: 28,
-    paddingTop: 16,
-    backgroundColor: 'rgba(0, 0, 0, 0.45)',
   },
   sideControlBtn: {
     alignItems: 'center',
     justifyContent: 'center',
-    width: 68,
+    minWidth: 70,
+    paddingBottom: 2,
   },
   sideIconCircle: {
-    width: 48,
-    height: 48,
-    borderRadius: 24,
-    backgroundColor: 'rgba(255, 255, 255, 0.18)',
     justifyContent: 'center',
     alignItems: 'center',
-    marginBottom: 5,
+    marginBottom: 6,
     borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.25)',
   },
   sideControlText: {
-    color: '#FFFFFF',
-    fontSize: scaleFont(11),
     fontWeight: '600',
   },
+  shutterColumn: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   shutterOuter: {
-    width: 76,
-    height: 76,
-    borderRadius: 38,
-    borderWidth: 4,
-    borderColor: '#FFFFFF',
+    borderWidth: 3,
     justifyContent: 'center',
     alignItems: 'center',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.4,
-    shadowRadius: 6,
-    elevation: 8,
+    marginBottom: 6,
   },
   shutterInner: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
-    backgroundColor: '#EAB308',
     justifyContent: 'center',
     alignItems: 'center',
+  },
+  shutterLabel: {
+    fontWeight: '700',
+    letterSpacing: 0.3,
   },
   noPermissionContainer: {
     justifyContent: 'center',
     alignItems: 'center',
-    backgroundColor: '#0F172A',
     paddingHorizontal: 24,
   },
   noPermissionCard: {
     width: '100%',
-    maxWidth: 340,
     padding: 24,
-    borderRadius: 24,
-    backgroundColor: '#1E293B',
+    borderRadius: 22,
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#334155',
   },
   noPermissionIconCircle: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
-    backgroundColor: 'rgba(234, 179, 8, 0.15)',
+    width: 64,
+    height: 64,
+    borderRadius: 32,
+    borderWidth: 1,
     justifyContent: 'center',
     alignItems: 'center',
     marginBottom: 16,
   },
   noPermissionTitle: {
-    color: '#FFFFFF',
-    fontSize: scaleFont(18),
     fontWeight: '700',
     textAlign: 'center',
     marginBottom: 8,
   },
   noPermissionText: {
-    color: '#94A3B8',
-    fontSize: scaleFont(13),
     lineHeight: 19,
     textAlign: 'center',
     marginBottom: 20,
@@ -786,33 +910,28 @@ const styles = StyleSheet.create({
     width: '100%',
     paddingVertical: 14,
     borderRadius: 14,
-    backgroundColor: '#EAB308',
     alignItems: 'center',
     marginBottom: 10,
   },
   permissionActionBtnText: {
-    color: '#000000',
-    fontSize: scaleFont(14),
     fontWeight: '700',
   },
   permissionGalleryBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
+    gap: 8,
     width: '100%',
     paddingVertical: 12,
     borderRadius: 14,
-    backgroundColor: 'rgba(255, 255, 255, 0.1)',
+    borderWidth: 1,
   },
   permissionGalleryBtnText: {
-    color: '#FFFFFF',
-    fontSize: scaleFont(13),
     fontWeight: '600',
   },
   processingOverlay: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'rgba(0, 0, 0, 0.75)',
+    backgroundColor: 'rgba(14, 17, 22, 0.78)',
     justifyContent: 'center',
     alignItems: 'center',
     zIndex: 99,
@@ -820,24 +939,25 @@ const styles = StyleSheet.create({
   },
   processingCard: {
     width: '100%',
-    maxWidth: 320,
-    padding: 28,
-    borderRadius: 24,
-    backgroundColor: '#1E293B',
+    padding: 26,
+    borderRadius: 22,
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#334155',
+  },
+  processingSpinnerWrap: {
+    width: 62,
+    height: 62,
+    borderRadius: 31,
+    borderWidth: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
   },
   processingTitle: {
-    color: '#FFFFFF',
-    fontSize: scaleFont(16),
     fontWeight: '700',
     marginTop: 16,
     textAlign: 'center',
   },
   processingSubtitle: {
-    color: '#94A3B8',
-    fontSize: scaleFont(12),
     marginTop: 6,
     textAlign: 'center',
     lineHeight: 18,

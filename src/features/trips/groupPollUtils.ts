@@ -1,0 +1,194 @@
+import type { TripMessage } from '../../types/database';
+
+export type ChatPoll = {
+  id: string;
+  question: string;
+  created_at: string;
+  author: string;
+  options: string[];
+  multiple: boolean;
+  attendance: boolean;
+  converted: boolean;
+  votes: Record<string, number[]>;
+};
+
+export interface GroupPollHistoryPayload {
+  group: string;
+  me: string;
+  items: ChatPoll[];
+  viewer: string;
+}
+
+export function isMissingRpcError(error: any, rpcName: string): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || error.details || '');
+  return (
+    code === 'PGRST202' ||
+    code === '42883' ||
+    error.status === 404 ||
+    msg.toLowerCase().includes(rpcName.toLowerCase())
+  );
+}
+
+export function isLedgerTypeRejectionError(error: any): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = String(error.message || '');
+  return code === 'P0002' || /no.*found/i.test(msg);
+}
+
+/**
+ * Normalizes a `group_poll_plan` response (`{ me, polls, choices }`) into `ChatPoll[]`
+ * so chat poll cards render even before `group_poll_history` finishes or as a fallback.
+ */
+export function planToChatPolls(
+  data: any,
+  existing: ChatPoll[] = [],
+  preserveConverted = false
+): ChatPoll[] {
+  const existingById = new Map(existing.map(p => [p.id, p]));
+  const items: ChatPoll[] = [];
+  const seenIds = new Set<string>();
+  const fallbackTime = new Date().toISOString();
+
+  const attendanceList = Array.isArray(data?.polls) ? data.polls : [];
+  for (const raw of attendanceList) {
+    if (!raw || typeof raw.id !== 'string' || typeof raw.question !== 'string') continue;
+    const prev = existingById.get(raw.id);
+    const votes: Record<string, number[]> = {};
+    if (raw.votes && typeof raw.votes === 'object') {
+      for (const [memberId, going] of Object.entries(raw.votes as Record<string, unknown>)) {
+        if (typeof going === 'boolean') {
+          votes[memberId] = [going ? 0 : 1];
+        } else if (Array.isArray(going)) {
+          votes[memberId] = going.filter((v): v is number => typeof v === 'number');
+        }
+      }
+    }
+    seenIds.add(raw.id);
+    items.push({
+      id: raw.id,
+      question: raw.question,
+      created_at:
+        typeof raw.created_at === 'string' && raw.created_at
+          ? raw.created_at
+          : prev?.created_at || fallbackTime,
+      author:
+        typeof raw.author === 'string' && raw.author
+          ? raw.author
+          : prev?.author || '',
+      options: ['Yes', 'No'],
+      multiple: false,
+      attendance: true,
+      converted: Boolean(raw.converted ?? prev?.converted),
+      votes,
+    });
+  }
+
+  const choiceList = Array.isArray(data?.choices) ? data.choices : [];
+  for (const raw of choiceList) {
+    if (!raw || typeof raw.id !== 'string' || typeof raw.question !== 'string') continue;
+    const prev = existingById.get(raw.id);
+    const votes: Record<string, number[]> = {};
+    if (raw.votes && typeof raw.votes === 'object') {
+      for (const [memberId, picks] of Object.entries(raw.votes as Record<string, unknown>)) {
+        if (Array.isArray(picks)) {
+          const cleanPicks = picks.filter((v): v is number => typeof v === 'number');
+          if (cleanPicks.length > 0) votes[memberId] = cleanPicks;
+        }
+      }
+    }
+    seenIds.add(raw.id);
+    items.push({
+      id: raw.id,
+      question: raw.question,
+      created_at:
+        typeof raw.created_at === 'string' && raw.created_at
+          ? raw.created_at
+          : prev?.created_at || fallbackTime,
+      author:
+        typeof raw.author === 'string' && raw.author
+          ? raw.author
+          : prev?.author || '',
+      options: Array.isArray(raw.options) ? raw.options.map(String) : prev?.options || [],
+      multiple: Boolean(raw.multiple),
+      attendance: false,
+      converted: false,
+      votes,
+    });
+  }
+
+  if (preserveConverted) {
+    for (const prev of existing) {
+      if (prev.attendance && prev.converted && !seenIds.has(prev.id)) {
+        items.push(prev);
+      }
+    }
+  }
+
+  return items.sort((a, b) => {
+    const diff = (Date.parse(a.created_at) || 0) - (Date.parse(b.created_at) || 0);
+    return diff !== 0 ? diff : a.id.localeCompare(b.id);
+  });
+}
+
+export function applyOptimisticPollVote(
+  items: ChatPoll[],
+  me: string,
+  action: string,
+  params: Record<string, unknown>
+): ChatPoll[] {
+  if (!me || typeof params.poll !== 'string') return items;
+  const pollId = params.poll;
+
+  return items.map(poll => {
+    if (poll.id !== pollId) return poll;
+
+    if (action === 'vote' && poll.attendance) {
+      return {
+        ...poll,
+        votes: {
+          ...poll.votes,
+          [me]: [params.answer === true ? 0 : 1],
+        },
+      };
+    }
+
+    if (action === 'pick' && !poll.attendance) {
+      const selected = Array.isArray(params.selected)
+        ? params.selected.filter((v): v is number => typeof v === 'number')
+        : [];
+      const nextVotes = { ...poll.votes };
+      if (selected.length === 0) {
+        delete nextVotes[me];
+      } else {
+        nextVotes[me] = selected;
+      }
+      return {
+        ...poll,
+        votes: nextVotes,
+      };
+    }
+
+    if (action === 'create' && poll.attendance) {
+      return {
+        ...poll,
+        converted: true,
+      };
+    }
+
+    return poll;
+  });
+}
+
+export function pollsToTripMessages(groupId: string, items: ChatPoll[]): TripMessage[] {
+  return items.map(
+    (poll): TripMessage => ({
+      id: 'group-poll:' + poll.id,
+      trip_id: groupId,
+      created_at: poll.created_at,
+      sender_id: poll.author,
+    })
+  );
+}
