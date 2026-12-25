@@ -13,8 +13,10 @@ import {
   TripMessage,
   SplitType,
   PaymentMode,
+  TripRouteStop,
 } from '../../types/database';
-export type { Trip, TripMember, Expense, ExpenseSplit } from '../../types/database';
+export type { Trip, TripMember, Expense, ExpenseSplit, TripRouteStop } from '../../types/database';
+import { getTripRouteMeta, saveTripRouteMeta, TripRouteMeta } from '../../services/tripRouteService';
 import { expenseCardSplit, reconcileShares, splitEqual, splitExact } from '../../services/split';
 import {
   findLatestDisputeMessageIndex,
@@ -240,7 +242,8 @@ interface TripStoreState {
     imageUrl?: string | null,
     description?: string | null,
     initialMembers?: { name: string; phoneNumber?: string }[],
-    budgetPerPersonPaise?: number | null
+    budgetPerPersonPaise?: number | null,
+    routeMeta?: TripRouteMeta | null
   ) => Promise<Trip | null>;
   checkBudgetExceeded: (
     tripId: string,
@@ -453,7 +456,8 @@ export function parseMessagePayload(rawContent: string) {
     | 'audio'
     | 'payment_settlement'
     | 'payment_claim'
-    | 'payment_request' = 'text';
+    | 'payment_request'
+    | 'location_suggestion' = 'text';
   let displayText = rawContent || '';
   let expData: any = undefined;
   let expId: string | undefined = undefined;
@@ -1230,7 +1234,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
     imageUrl?: string | null,
     description?: string | null,
     initialMembers?: { name: string; phoneNumber?: string }[],
-    budgetPerPersonPaise?: number | null
+    budgetPerPersonPaise?: number | null,
+    routeMeta?: TripRouteMeta | null
   ) => {
     const profile = useAuthStore.getState().profile;
     const profileId = profile?.id && isValidUUID(profile?.id) ? profile.id : null;
@@ -1271,6 +1276,10 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       created_by: effectiveUserId,
       created_at: new Date().toISOString(),
       budget_per_person_paise: budgetPerPersonPaise ?? null,
+      destination_location: routeMeta?.destination_location ?? null,
+      destination_latitude: routeMeta?.destination_latitude ?? null,
+      destination_longitude: routeMeta?.destination_longitude ?? null,
+      route_stops: routeMeta?.route_stops ?? [],
       _pendingSync: true,
     } as any;
 
@@ -1365,6 +1374,12 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         expenses: [],
         messages: [],
       }));
+      if (
+        routeMeta &&
+        (routeMeta.destination_location || (routeMeta.route_stops && routeMeta.route_stops.length > 0))
+      ) {
+        await saveTripRouteMeta(tripData.id, routeMeta);
+      }
     } catch (e: any) {
       console.log('AppStorage write notice:', e?.message);
     }
@@ -1424,6 +1439,22 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
         }
 
         if (!tripError) {
+          // Opportunistically persist destination & route stops if migration columns exist
+          if (
+            routeMeta &&
+            (routeMeta.destination_location || (routeMeta.route_stops && routeMeta.route_stops.length > 0))
+          ) {
+            supabase
+              .from('trips')
+              .update({
+                destination_location: routeMeta.destination_location ?? null,
+                destination_latitude: routeMeta.destination_latitude ?? null,
+                destination_longitude: routeMeta.destination_longitude ?? null,
+                route_stops: routeMeta.route_stops ?? [],
+              } as any)
+              .eq('id', newTripId)
+              .then(() => {}, () => {});
+          }
           // Upload only after the server can authorize this trip's creator.
           if(finalImageUrl && /^(file|content|ph):/.test(finalImageUrl)){
             const cover=await uploadTripCoverImage(newTripId,finalImageUrl).catch(()=>null);
@@ -1548,6 +1579,19 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
 
     // 2. Immediately persist to AppStorage across candidate user keys
     try {
+      if (
+        updates.destination_location !== undefined ||
+        updates.destination_latitude !== undefined ||
+        updates.destination_longitude !== undefined ||
+        updates.route_stops !== undefined
+      ) {
+        await saveTripRouteMeta(tripId, {
+          destination_location: updatedTrip.destination_location ?? null,
+          destination_latitude: updatedTrip.destination_latitude ?? null,
+          destination_longitude: updatedTrip.destination_longitude ?? null,
+          route_stops: updatedTrip.route_stops ?? [],
+        });
+      }
       const candidateUserIds = Array.from(new Set([useAuthStore.getState().profile?.id, authUser?.id].filter(Boolean)));
       for (const uid of (candidateUserIds.length > 0 ? candidateUserIds : [authUser?.id || 'local_user'])) {
         await AppStorage.setItem(getUserTripsStorageKey(uid), JSON.stringify(newTrips));
@@ -1586,12 +1630,29 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
           updated_at: new Date().toISOString(),
         };
 
+        const routeUpdatesPresent =
+          updates.destination_location !== undefined ||
+          updates.destination_latitude !== undefined ||
+          updates.destination_longitude !== undefined ||
+          updates.route_stops !== undefined;
+
+        const fullUpdateData = routeUpdatesPresent
+          ? {
+              ...updateData,
+              destination_location: updatedTrip.destination_location ?? null,
+              destination_latitude: updatedTrip.destination_latitude ?? null,
+              destination_longitude: updatedTrip.destination_longitude ?? null,
+              route_stops: updatedTrip.route_stops ?? [],
+            }
+          : updateData;
+
         const adminRes = await withTimeout(
-          supabase.from('trips').update(updateData).eq('id', tripId),
+          supabase.from('trips').update(fullUpdateData).eq('id', tripId),
           3500
         ).catch(() => null);
 
         if (!adminRes || adminRes.error) {
+          // Graceful fallback if route columns migration has not been applied yet
           await withTimeout(
             supabase.from('trips').update(updateData).eq('id', tripId),
             3000
@@ -1828,8 +1889,9 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
 
       let mergedActiveTrip: Trip | null = localTrip || null;
       if (tripData) {
+        const localRouteMeta = await getTripRouteMeta(tripId);
         // Merge Supabase data with local trip to preserve local-only fields
-        // (trip_type, friend_id, currency, etc. that Supabase schema may not have)
+        // (trip_type, friend_id, currency, route_stops, destination, etc. that Supabase schema may not have)
         const effectiveImg = (tripData as any).image_url || localTrip?.image_url || null;
         mergedActiveTrip = {
           ...(tripData as Trip),
@@ -1837,6 +1899,27 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
           trip_type: (tripData as any).trip_type || localTrip?.trip_type,
           friend_id: (tripData as any).friend_id || localTrip?.friend_id,
           currency: (tripData as any).currency || localTrip?.currency,
+          destination_location:
+            (tripData as any).destination_location ??
+            localRouteMeta?.destination_location ??
+            localTrip?.destination_location ??
+            null,
+          destination_latitude:
+            (tripData as any).destination_latitude ??
+            localRouteMeta?.destination_latitude ??
+            localTrip?.destination_latitude ??
+            null,
+          destination_longitude:
+            (tripData as any).destination_longitude ??
+            localRouteMeta?.destination_longitude ??
+            localTrip?.destination_longitude ??
+            null,
+          route_stops:
+            Array.isArray((tripData as any).route_stops) && (tripData as any).route_stops.length > 0
+              ? (tripData as any).route_stops
+              : localRouteMeta?.route_stops && localRouteMeta.route_stops.length > 0
+              ? localRouteMeta.route_stops
+              : localTrip?.route_stops ?? [],
         };
         set({ activeTrip: mergedActiveTrip });
 
@@ -4462,7 +4545,8 @@ export const useTripStore = create<TripStoreState>((set, get) => ({
       | 'audio'
       | 'payment_claim'
       | 'payment_settlement'
-      | 'payment_request' =
+      | 'payment_request'
+      | 'location_suggestion' =
       mediaData ? mediaData.type : 'text';
     let displayText = text.trim();
     let expData: any = undefined;

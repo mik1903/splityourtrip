@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Alert, Keyboard, Pressable, Share, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../theme/useThemeStore';
@@ -6,6 +6,13 @@ import { useResponsive } from '../theme/responsive';
 import type { TripMember } from '../types/database';
 import { formatPollShareText, type ChatPoll } from '../features/trips/groupPollUtils';
 import { StandardBottomSheet } from './StandardBottomSheet';
+import LocationMapView from './LocationMapView';
+import LocationPickerModal from './LocationPickerModal';
+import {
+  getPollLocationMeta,
+  saveTripRouteMeta,
+  type SavedLocationMeta,
+} from '../services/tripRouteService';
 
 export type { ChatPoll };
 
@@ -33,6 +40,30 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
   const [editMultiple, setEditMultiple] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [pollLocation, setPollLocation] = useState<SavedLocationMeta | null>(null);
+  const [tripLocation, setTripLocation] = useState<SavedLocationMeta | null>(null);
+  const [showMapViewer, setShowMapViewer] = useState(false);
+  const [showTripLocPicker, setShowTripLocPicker] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      const byId = await getPollLocationMeta(poll.id);
+      if (mounted && byId) {
+        setPollLocation(byId);
+        return;
+      }
+      if (poll.question) {
+        const byQuestion = await getPollLocationMeta(
+          `${members[0]?.trip_id || ''}:q:${poll.question.trim().toLowerCase()}`
+        );
+        if (mounted && byQuestion) setPollLocation(byQuestion);
+      }
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, [poll.id, poll.question, members]);
 
   const own = me ? poll.votes[me] || [] : [];
   const voters = Object.keys(poll.votes).filter(
@@ -143,6 +174,7 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
       Alert.alert('Vote Yes first', 'Only someone attending can create this trip.');
       return;
     }
+    setTripLocation(pollLocation);
     setError('');
     setSheet('create');
   }
@@ -310,6 +342,44 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
       </View>
 
       <Text style={heading}>{poll.question}</Text>
+      {pollLocation && (
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => setShowMapViewer(true)}
+          style={{
+            borderRadius: 12,
+            overflow: 'hidden',
+            borderWidth: 1,
+            borderColor: c.border,
+            backgroundColor: c.inputBackground,
+          }}
+        >
+          <LocationMapView
+            latitude={pollLocation.latitude}
+            longitude={pollLocation.longitude}
+            markerCoords={{ latitude: pollLocation.latitude, longitude: pollLocation.longitude }}
+            zoom={13}
+            height={92}
+            borderRadius={0}
+            showControls={false}
+            style={{ borderWidth: 0 }}
+          />
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, paddingVertical: 7 }}>
+            <Ionicons name="location" size={14} color={c.primary} />
+            <View style={{ flex: 1 }}>
+              <Text style={{ color: c.text, fontWeight: '700', fontSize: scaleFont(12.5) }} numberOfLines={1}>
+                {pollLocation.name}
+              </Text>
+              {!!pollLocation.address && (
+                <Text style={{ color: c.textSecondary, fontSize: scaleFont(11) }} numberOfLines={1}>
+                  {pollLocation.address}
+                </Text>
+              )}
+            </View>
+            <Text style={{ color: c.primary, fontWeight: '600', fontSize: scaleFont(11.5) }}>View map</Text>
+          </View>
+        </Pressable>
+      )}
       <View style={row}>
         <Text style={[small, { flexShrink: 1 }]}>{subLabel}</Text>
         {isClosed && !poll.converted && (
@@ -571,6 +641,31 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                 value={title}
                 onChangeText={setTitle}
               />
+              <Pressable
+                accessibilityRole="button"
+                disabled={busy}
+                onPress={() => setShowTripLocPicker(true)}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: 12,
+                  borderRadius: 12,
+                  backgroundColor: c.inputBackground,
+                  borderWidth: 1,
+                  borderColor: c.border,
+                }}
+              >
+                <Ionicons name={tripLocation ? 'location' : 'map-outline'} size={18} color={c.primary} />
+                <Text style={{ flex: 1, color: tripLocation ? c.text : c.primary, fontWeight: '600', fontSize: scaleFont(14) }} numberOfLines={1}>
+                  {tripLocation ? tripLocation.name : 'Select destination on map (Optional)'}
+                </Text>
+                {tripLocation && (
+                  <Pressable onPress={() => setTripLocation(null)}>
+                    <Ionicons name="close-circle" size={18} color={c.textMuted} />
+                  </Pressable>
+                )}
+              </Pressable>
               <Text style={small}>Going · {yes.length}</Text>
               {yes.map(id => (
                 <Text key={id} style={{ color: c.text }}>
@@ -582,7 +677,26 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                 'Create trip',
                 () => {
                   Keyboard.dismiss();
-                  void run('create', { title: title.trim(), roster: yes });
+                  void (async () => {
+                    if (tripLocation) {
+                      await saveTripRouteMeta(`pending_poll_${poll.id}`, {
+                        destination_location: tripLocation.name,
+                        destination_latitude: tripLocation.latitude,
+                        destination_longitude: tripLocation.longitude,
+                        route_stops: [
+                          {
+                            id: `stop_${Date.now().toString(36)}`,
+                            name: tripLocation.name,
+                            address: tripLocation.address || null,
+                            latitude: tripLocation.latitude,
+                            longitude: tripLocation.longitude,
+                            order: 0,
+                          },
+                        ],
+                      });
+                    }
+                    await run('create', { title: title.trim(), roster: yes });
+                  })();
                 },
                 true,
                 busy || !title.trim() || !yes.includes(me) || !canVote
@@ -612,6 +726,34 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
             </>
           )}
         </StandardBottomSheet>
+      )}
+
+      {showMapViewer && pollLocation && (
+        <LocationPickerModal
+          visible
+          onClose={() => setShowMapViewer(false)}
+          mode="viewer"
+          initialLocation={pollLocation}
+        />
+      )}
+
+      {showTripLocPicker && (
+        <LocationPickerModal
+          visible
+          onClose={() => setShowTripLocPicker(false)}
+          mode="location"
+          title="Select Trip Destination"
+          initialLocation={tripLocation}
+          onConfirmLocation={sel => {
+            if (sel.latitude === null || sel.longitude === null) return;
+            setTripLocation({
+              name: sel.title || sel.label,
+              address: sel.subtitle || null,
+              latitude: sel.latitude,
+              longitude: sel.longitude,
+            });
+          }}
+        />
       )}
     </View>
   );

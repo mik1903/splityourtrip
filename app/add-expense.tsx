@@ -25,6 +25,9 @@ import { useContactsStore, FriendContact } from '../src/features/contacts/useCon
 import { useAuthStore } from '../src/features/auth/useAuthStore';
 import { formatCurrencyAmount } from '../src/services/currency';
 import { DraggableBottomSheet } from '../src/components/DraggableBottomSheet';
+import LocationMapView from '../src/components/LocationMapView';
+import LocationPickerModal from '../src/components/LocationPickerModal';
+import type { SavedLocationMeta } from '../src/services/tripRouteService';
 
 const PAGE_SIZE = 12;
 
@@ -92,6 +95,8 @@ export default function AddExpenseScreen() {
   const [showCreateTripModal, setShowCreateTripModal] = useState(false);
   const [newTripName, setNewTripName] = useState('');
   const [newTripBudget, setNewTripBudget] = useState('');
+  const [newTripLocation, setNewTripLocation] = useState<SavedLocationMeta | null>(null);
+  const [showTripLocPicker, setShowTripLocPicker] = useState(false);
   const [creatingTrip, setCreatingTrip] = useState(false);
 
   // Inline "Add Contact" Modal
@@ -276,12 +281,30 @@ export default function AddExpenseScreen() {
         null,
         null,
         [],
-        budgetPaise
+        budgetPaise,
+        newTripLocation
+          ? {
+              destination_location: newTripLocation.name,
+              destination_latitude: newTripLocation.latitude,
+              destination_longitude: newTripLocation.longitude,
+              route_stops: [
+                {
+                  id: `stop_${Date.now().toString(36)}`,
+                  name: newTripLocation.name,
+                  address: newTripLocation.address || null,
+                  latitude: newTripLocation.latitude,
+                  longitude: newTripLocation.longitude,
+                  order: 0,
+                },
+              ],
+            }
+          : null
       );
       if (created) {
         setShowCreateTripModal(false);
         setNewTripName('');
         setNewTripBudget('');
+        setNewTripLocation(null);
         router.replace({
           pathname: '/trip/[id]/add',
           params: { id: created.id, ...prefillParams },
@@ -819,6 +842,51 @@ export default function AddExpenseScreen() {
                 keyboardType="numeric"
               />
 
+              <Text style={[styles.inputLabel, { color: colors.textSecondary, marginTop: 12 }]}>
+                Destination on Map (Optional)
+              </Text>
+              {newTripLocation ? (
+                <View style={{ gap: 6, borderRadius: 12, padding: 8, backgroundColor: colors.inputBackground, borderWidth: 1, borderColor: colors.border }}>
+                  <LocationMapView
+                    latitude={newTripLocation.latitude}
+                    longitude={newTripLocation.longitude}
+                    markerCoords={{ latitude: newTripLocation.latitude, longitude: newTripLocation.longitude }}
+                    zoom={13}
+                    height={90}
+                    borderRadius={8}
+                    showControls={false}
+                    onPress={() => setShowTripLocPicker(true)}
+                  />
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <Ionicons name="location" size={15} color={colors.primary} />
+                    <Text style={{ flex: 1, color: colors.text, fontWeight: '600', fontSize: 13 }} numberOfLines={1}>
+                      {newTripLocation.name}
+                    </Text>
+                    <TouchableOpacity onPress={() => setNewTripLocation(null)}>
+                      <Ionicons name="close-circle" size={18} color={colors.textMuted} />
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ) : (
+                <TouchableOpacity
+                  style={[
+                    styles.dialogInput,
+                    {
+                      backgroundColor: colors.inputBackground,
+                      borderColor: colors.border,
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                    },
+                  ]}
+                  onPress={() => setShowTripLocPicker(true)}
+                >
+                  <Ionicons name="map-outline" size={18} color={colors.primary} />
+                  <Text style={{ color: colors.primary, fontWeight: '600' }}>Select Location on Map</Text>
+                </TouchableOpacity>
+              )}
+
               <TouchableOpacity
                 style={[
                   styles.dialogSubmitBtn,
@@ -842,6 +910,25 @@ export default function AddExpenseScreen() {
               </TouchableOpacity>
             </View>
       </DraggableBottomSheet>
+
+      {showTripLocPicker && (
+        <LocationPickerModal
+          visible={showTripLocPicker}
+          onClose={() => setShowTripLocPicker(false)}
+          mode="location"
+          title="Select Trip Destination"
+          initialLocation={newTripLocation}
+          onConfirmLocation={sel => {
+            if (sel.latitude === null || sel.longitude === null) return;
+            setNewTripLocation({
+              name: sel.title || sel.label,
+              address: sel.subtitle || null,
+              latitude: sel.latitude,
+              longitude: sel.longitude,
+            });
+          }}
+        />
+      )}
 
       {/* ADD CONTACT MODAL */}
       <DraggableBottomSheet

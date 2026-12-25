@@ -38,6 +38,7 @@ import {
 import { useContactsStore } from '../src/features/contacts/useContactsStore';
 import { useResponsive } from '../src/theme/responsive';
 import { useUpdateStore } from '../src/features/updates/useUpdateStore';
+import { useAppTourStore } from '../src/features/onboarding/useAppTourStore';
 import { CURRENT_APP_VERSION, CURRENT_BUILD_NUMBER } from '../src/services/appUpdateService';
 
 export default function SettingsScreen() {
@@ -506,6 +507,35 @@ export default function SettingsScreen() {
           },
         ]}
       >
+        <TouchableOpacity
+          style={[styles.settingRow, { borderBottomColor: colors.borderLight }]}
+          onPress={() => {
+            router.navigate('/(tabs)');
+            setTimeout(() => {
+              useAppTourStore.getState().openTour(0);
+            }, 180);
+          }}
+          activeOpacity={0.7}
+        >
+          <View style={styles.settingLabelRow}>
+            <View
+              style={[
+                styles.iconBox,
+                { backgroundColor: colors.warningBg },
+              ]}
+            >
+              <Ionicons name="compass-outline" size={18} color={colors.warning} />
+            </View>
+            <View>
+              <Text style={[styles.settingTitle, { color: colors.text }]}>App Feature Guide</Text>
+              <Text style={[styles.settingSub, { color: colors.textSecondary }]}>
+                Replay the step-by-step tour of all features
+              </Text>
+            </View>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+        </TouchableOpacity>
+
         <TouchableOpacity
           style={[styles.settingRow, { borderBottomColor: colors.borderLight }]}
           onPress={() => router.push('/about')}

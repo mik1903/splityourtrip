@@ -3,7 +3,7 @@ import * as Location from 'expo-location';
 import { AppStorage } from '../lib/storage';
 import type { Expense } from '../types/database';
 
-export type LocationSource = 'gps' | 'nearby' | 'search' | 'recent' | 'manual';
+export type LocationSource = 'gps' | 'nearby' | 'search' | 'recent' | 'manual' | 'map';
 
 export interface LocationSelection {
   /** Clean concise display label persisted to expense.location */

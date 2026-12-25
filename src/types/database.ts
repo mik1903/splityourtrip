@@ -17,6 +17,32 @@ export interface Profile {
   updated_at?: string;
 }
 
+export interface TripRouteStop {
+  id: string;
+  name: string;
+  address?: string | null;
+  latitude: number;
+  longitude: number;
+  /** Optional ISO date string (YYYY-MM-DD) */
+  date?: string | null;
+  /** Optional 24h time string (HH:mm) */
+  time?: string | null;
+  note?: string | null;
+  order: number;
+}
+
+export type LocationSuggestionCategory = 'place' | 'stay' | 'food' | 'stop' | 'meetup';
+
+export interface LocationSuggestionData {
+  name: string;
+  address?: string | null;
+  latitude: number;
+  longitude: number;
+  category?: LocationSuggestionCategory;
+  note?: string | null;
+  place_type?: string | null;
+}
+
 export interface Trip {
   id: string;
   name: string;
@@ -35,6 +61,12 @@ export interface Trip {
   updated_at?: string;
   /** Budget per person in Paise (integer). 0 or undefined = no budget set. */
   budget_per_person_paise?: number | null;
+  /** Primary trip destination selected on map */
+  destination_location?: string | null;
+  destination_latitude?: number | null;
+  destination_longitude?: number | null;
+  /** Planned trip route stops with date & time */
+  route_stops?: TripRouteStop[] | null;
 }
 
 export interface TripMember {
@@ -149,7 +181,7 @@ export interface TripMessage {
   sender_name?: string;
   message?: string;
   content?: string;
-  type?: 'text' | 'expense' | 'dispute' | 'dispute_resolved' | 'system' | 'image' | 'video' | 'document' | 'audio' | 'payment_settlement' | 'payment_claim' | 'payment_request';
+  type?: 'text' | 'expense' | 'dispute' | 'dispute_resolved' | 'system' | 'image' | 'video' | 'document' | 'audio' | 'payment_settlement' | 'payment_claim' | 'payment_request' | 'location_suggestion';
   chat_type?: 'group' | 'individual' | 'trip' | 'user';
   media_url?: string;
   media_name?: string;

@@ -16,6 +16,8 @@ import NotificationToast from '../../src/components/NotificationToast';
 import NotificationCenterModal from '../../src/components/NotificationCenterModal';
 import SettleUpModal from '../../src/components/SettleUpModal';
 import VoiceExpenseModal from '../../src/components/VoiceExpenseModal';
+import AppTourStepper from '../../src/components/AppTourStepper';
+import { useAppTourStore } from '../../src/features/onboarding/useAppTourStore';
 import { useNotificationStore } from '../../src/features/notifications/useNotificationStore';
 import { useContactsStore } from '../../src/features/contacts/useContactsStore';
 import { syncWidgetSummary, syncPendingAssistantVoiceExpenses, syncAssistantData, clearAssistantData } from '../../src/services/widgetService';
@@ -77,6 +79,19 @@ function AccountTabs({viewer}:{viewer:string}) {
   useEffect(() => {
     loadNotifications(user?.id);
   }, [user?.id]);
+
+  // Hydrate & auto-open interactive app feature tour once per account on first visit
+  useEffect(() => {
+    if (!viewer) {
+      void useAppTourStore.getState().hydrateTour(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (useTripStore.getState().isVoiceModalOpen) return;
+      void useAppTourStore.getState().hydrateTour(viewer);
+    }, 650);
+    return () => clearTimeout(timer);
+  }, [viewer]);
 
   // Ensure contacts are initialized for share shortcuts & summaries
   useEffect(() => {
@@ -422,6 +437,9 @@ function AccountTabs({viewer}:{viewer:string}) {
         visible={isVoiceModalOpen}
         onClose={() => setVoiceModalOpen(false)}
       />
+
+      {/* First-run & Replayable App Feature Tour Stepper */}
+      <AppTourStepper />
     </>
   );
 }

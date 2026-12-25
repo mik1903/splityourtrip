@@ -5,6 +5,7 @@ import { supabase } from '../../lib/supabase';
 import { AppStorage } from '../../lib/storage';
 import { useAuthStore } from '../auth/useAuthStore';
 import { useTripStore } from './useTripStore';
+import { getTripRouteMeta, saveTripRouteMeta } from '../../services/tripRouteService';
 import type { ChatPoll, GroupPollHistoryPayload } from './groupPollUtils';
 import {
   applyOptimisticPollVote,
@@ -251,6 +252,18 @@ export function useGroupPollHistory(
       }
 
       if (action === 'create' && data.trip) {
+        if (typeof params.poll === 'string' && params.poll) {
+          const pendingMeta = await getTripRouteMeta(`pending_poll_${params.poll}`);
+          if (pendingMeta) {
+            await saveTripRouteMeta(data.trip, pendingMeta);
+            await useTripStore.getState().updateTrip(data.trip, {
+              destination_location: pendingMeta.destination_location ?? null,
+              destination_latitude: pendingMeta.destination_latitude ?? null,
+              destination_longitude: pendingMeta.destination_longitude ?? null,
+              route_stops: pendingMeta.route_stops ?? [],
+            });
+          }
+        }
         broadcastPollUpdate();
         void refresh();
         await useTripStore.getState().fetchTrips(viewer, true);

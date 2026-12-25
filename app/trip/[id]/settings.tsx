@@ -383,7 +383,17 @@ export default function TripSettingsScreen() {
             try {
               await updateTrip(id, { status: 'settled' });
               setStatus('settled');
-              Alert.alert('Trip Completed', `"${tripName}" has been successfully marked as completed in the database.`);
+              Alert.alert(
+                'Trip Completed',
+                `"${tripName}" has been marked as completed. View your route & expense analysis on the map!`,
+                [
+                  { text: 'Done', style: 'cancel' },
+                  {
+                    text: 'View Map Analysis',
+                    onPress: () => router.push(`/trip/${id}/info?tab=route` as any),
+                  },
+                ]
+              );
             } catch (e: any) {
               Alert.alert('Error', e?.message || 'Could not complete trip.');
             } finally {
@@ -1288,6 +1298,34 @@ export default function TripSettingsScreen() {
                   </View>
                 )}
               </TouchableOpacity>
+
+              {status === 'settled' && trip?.trip_type === 'trip' && (
+                <TouchableOpacity
+                  style={[
+                    styles.adminActionBtn,
+                    {
+                      backgroundColor: colors.primary,
+                      borderColor: colors.primary,
+                      borderWidth: 1,
+                      marginTop: 10,
+                    },
+                  ]}
+                  onPress={() => router.push(`/trip/${id}/info?tab=route` as any)}
+                >
+                  <View style={styles.btnRow}>
+                    <Ionicons name="map-outline" size={18} color={isDark ? (colors.textOnSilver || '#B5504F') : '#FFFFFF'} />
+                    <Text
+                      style={[
+                        styles.adminActionBtnText,
+                        { color: isDark ? (colors.textOnSilver || '#B5504F') : '#FFFFFF' },
+                      ]}
+                      allowFontScaling={false}
+                    >
+                      View Route &amp; Expense Map Analysis
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+              )}
             </View>
           )}
 

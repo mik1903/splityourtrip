@@ -20,6 +20,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../theme/useThemeStore';
 import { useAuthStore } from '../features/auth/useAuthStore';
 import { useContactsStore } from '../features/contacts/useContactsStore';
+import { useAppTourStore } from '../features/onboarding/useAppTourStore';
 import { getCurrencyInfo } from '../services/currency';
 
 interface SidebarDrawerProps {
@@ -304,6 +305,28 @@ export default function SidebarDrawer({ visible, onClose }: SidebarDrawerProps) 
                 TOOLS & MORE
               </Text>
             </View>
+
+            <TouchableOpacity
+              style={[styles.menuItemRow, { borderBottomColor: colors.borderLight }]}
+              onPress={() => {
+                onClose();
+                setTimeout(() => {
+                  router.navigate('/(tabs)');
+                  useAppTourStore.getState().openTour(0);
+                }, 180);
+              }}
+            >
+              <View style={[styles.menuIconBox, { backgroundColor: colors.warningBg }]}>
+                <Ionicons name="compass" size={18} color={colors.warning} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.menuItemTitle, { color: colors.text }]}>App Guide & Tour</Text>
+                <Text style={[styles.menuItemSubtitle, { color: colors.textSecondary }]}>
+                  Step-by-step walkthrough of every feature
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+            </TouchableOpacity>
 
             <TouchableOpacity
               style={[styles.menuItemRow, { borderBottomColor: colors.borderLight }]}

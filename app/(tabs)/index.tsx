@@ -33,6 +33,11 @@ import { scaleFont, moderateScale, isSmallDevice } from '../../src/theme/respons
 import { LinearGradient } from '../../src/components/common/LinearGradient';
 import TripCoverBadge from '../../src/components/TripCoverBadge';
 import TripsListSkeleton from '../../src/components/TripsListSkeleton';
+import LocationMapView from '../../src/components/LocationMapView';
+import LocationPickerModal from '../../src/components/LocationPickerModal';
+import TripRoutePlanner from '../../src/components/TripRoutePlanner';
+import type { TripRouteStop } from '../../src/types/database';
+import type { SavedLocationMeta } from '../../src/services/tripRouteService';
 import { DraggableBottomSheet } from '../../src/components/DraggableBottomSheet';
 
 const PAGE_SIZE = 10;
@@ -58,6 +63,9 @@ export default function MyTripsScreen() {
   const [newTripImage, setNewTripImage] = useState<string | null>(null);
   const [newTripDescription, setNewTripDescription] = useState('');
   const [newTripBudget, setNewTripBudget] = useState('');
+  const [newTripDestination, setNewTripDestination] = useState<SavedLocationMeta | null>(null);
+  const [newTripRouteStops, setNewTripRouteStops] = useState<TripRouteStop[]>([]);
+  const [destPickerVisible, setDestPickerVisible] = useState(false);
   const [inviteCode, setInviteCode] = useState('');
   const [joinErrorMsg, setJoinErrorMsg] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -171,6 +179,22 @@ export default function MyTripsScreen() {
         ? Math.round(parseFloat(newTripBudget.trim()) * 100)
         : null;
 
+      const effectiveStops: TripRouteStop[] =
+        newTripRouteStops.length > 0
+          ? newTripRouteStops
+          : newTripDestination
+          ? [
+              {
+                id: `stop_${Date.now().toString(36)}`,
+                name: newTripDestination.name,
+                address: newTripDestination.address || null,
+                latitude: newTripDestination.latitude,
+                longitude: newTripDestination.longitude,
+                order: 0,
+              },
+            ]
+          : [];
+
       const trip = await createTrip(
         newTripName.trim(),
         userId,
@@ -180,10 +204,20 @@ export default function MyTripsScreen() {
         newTripImage,
         newTripDescription,
         [],
-        budgetPaise
+        budgetPaise,
+        newTripDestination || effectiveStops.length > 0
+          ? {
+              destination_location: newTripDestination?.name ?? effectiveStops[0]?.name ?? null,
+              destination_latitude: newTripDestination?.latitude ?? effectiveStops[0]?.latitude ?? null,
+              destination_longitude: newTripDestination?.longitude ?? effectiveStops[0]?.longitude ?? null,
+              route_stops: effectiveStops,
+            }
+          : null
       );
 
       if (trip) {
+        setNewTripDestination(null);
+        setNewTripRouteStops([]);
         setCreatedTrip(trip);
         setCreatedTripMembers([
           {
@@ -597,6 +631,88 @@ export default function MyTripsScreen() {
                     keyboardType="numeric"
                   />
 
+                  {/* Destination Location on Map */}
+                  <View style={{ marginTop: 10, gap: 6 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <Text style={[styles.modalLabel, { color: colors.textSecondary, marginTop: 0, marginBottom: 0 }]}>
+                        Destination on Map (Optional)
+                      </Text>
+                      {newTripDestination && (
+                        <TouchableOpacity onPress={() => setNewTripDestination(null)}>
+                          <Text style={{ color: colors.danger, fontSize: scaleFont(12), fontWeight: '600' }}>Remove</Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                    {newTripDestination ? (
+                      <View
+                        style={{
+                          borderRadius: 12,
+                          borderWidth: 1,
+                          borderColor: colors.border,
+                          backgroundColor: colors.inputBackground,
+                          padding: 10,
+                          gap: 8,
+                        }}
+                      >
+                        <LocationMapView
+                          latitude={newTripDestination.latitude}
+                          longitude={newTripDestination.longitude}
+                          markerCoords={{
+                            latitude: newTripDestination.latitude,
+                            longitude: newTripDestination.longitude,
+                          }}
+                          zoom={13}
+                          height={110}
+                          borderRadius={10}
+                          showControls={false}
+                          onPress={() => setDestPickerVisible(true)}
+                        />
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                          <Ionicons name="location" size={16} color={colors.primary} />
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ color: colors.text, fontWeight: '700', fontSize: scaleFont(13.5) }} numberOfLines={1}>
+                              {newTripDestination.name}
+                            </Text>
+                            {!!newTripDestination.address && (
+                              <Text style={{ color: colors.textSecondary, fontSize: scaleFont(11.5) }} numberOfLines={1}>
+                                {newTripDestination.address}
+                              </Text>
+                            )}
+                          </View>
+                          <TouchableOpacity onPress={() => setDestPickerVisible(true)}>
+                            <Text style={{ color: colors.primary, fontWeight: '600', fontSize: scaleFont(12) }}>Change</Text>
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    ) : (
+                      <TouchableOpacity
+                        style={[
+                          styles.uploadImageBtn,
+                          { backgroundColor: colors.inputBackground, borderColor: colors.border },
+                        ]}
+                        onPress={() => setDestPickerVisible(true)}
+                      >
+                        <Ionicons name="map-outline" size={18} color={colors.primary} />
+                        <Text style={[styles.uploadImageText, { color: colors.primary }]}>
+                          Select Destination on Map
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+
+                  {/* Trip Route & Schedule Planner */}
+                  {kind === 'trip' && (
+                    <View style={{ marginTop: 12 }}>
+                      <TripRoutePlanner
+                        stops={newTripRouteStops}
+                        onChangeStops={setNewTripRouteStops}
+                        compact
+                        mapHeight={135}
+                        title="Plan Full Route (Optional)"
+                      />
+                    </View>
+                  )}
+
                   <View style={styles.modalActions}>
                     <TouchableOpacity
                       style={[styles.cancelBtn, { borderColor: colors.border }]}
@@ -961,6 +1077,26 @@ export default function MyTripsScreen() {
                 </View>
               )}
         </DraggableBottomSheet>
+      )}
+
+      {destPickerVisible && (
+        <LocationPickerModal
+          visible={destPickerVisible}
+          onClose={() => setDestPickerVisible(false)}
+          mode="location"
+          title={`Select ${label} Destination`}
+          initialLocation={newTripDestination}
+          onConfirmLocation={sel => {
+            if (sel.latitude === null || sel.longitude === null) return;
+            const meta: SavedLocationMeta = {
+              name: sel.title || sel.label,
+              address: sel.subtitle || null,
+              latitude: sel.latitude,
+              longitude: sel.longitude,
+            };
+            setNewTripDestination(meta);
+          }}
+        />
       )}
 
       {/* Join Trip Modal */}

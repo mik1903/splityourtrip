@@ -38,7 +38,10 @@ import { PaymentMode, SplitType, TripMember } from '../../../../src/types/databa
 import { ChangeEntityModal, SelectedEntity } from '../../../../src/components/ChangeEntityModal';
 import { useNotificationStore } from '../../../../src/features/notifications/useNotificationStore';
 import ExpenseLocationPicker from '../../../../src/components/ExpenseLocationPicker';
+import LocationMapView from '../../../../src/components/LocationMapView';
+import { DraggableBottomSheet } from '../../../../src/components/DraggableBottomSheet';
 import { LocationSelection, saveRecentLocation } from '../../../../src/services/locationService';
+import { PICKER_MAP_ZOOM } from '../../../../src/services/mapTiles';
 
 const PAGE_SIZE = 10;
 const CATEGORIES = ['Food', 'Stay', 'Fuel', 'Tickets', 'Groceries', 'General'];
@@ -174,6 +177,11 @@ export default function BillDetailScreen() {
   // Pagination for split breakdown list (page size 10)
   const [splitsVisibleCount, setSplitsVisibleCount] = useState(PAGE_SIZE);
   const [loadingMoreSplits, setLoadingMoreSplits] = useState(false);
+
+  // In-app interactive map preview sheet
+  const [showExpenseMapSheet, setShowExpenseMapSheet] = useState(false);
+  const [expenseMapZoom, setExpenseMapZoom] = useState(PICKER_MAP_ZOOM);
+  const [expenseMapResetKey, setExpenseMapResetKey] = useState(0);
 
   const currentTrip = trips.find(t => t.id === tripId);
   const currencyCode = currentTrip?.currency || 'INR';
@@ -1081,28 +1089,37 @@ export default function BillDetailScreen() {
               <View
                 style={[
                   styles.infoCard,
+                  styles.locationCompactCard,
                   { backgroundColor: colors.card, borderColor: colors.border },
                 ]}
               >
                 <View style={styles.locationViewRow}>
                   <View style={[styles.locationDetailIconBox, { backgroundColor: colors.primaryLight }]}>
-                    <Ionicons name="location" size={20} color={colors.primary} />
+                    <Ionicons name="location" size={16} color={colors.primary} />
                   </View>
                   <View style={{ flex: 1, marginRight: 8 }}>
-                    <Text style={[styles.locationDetailTitle, { color: colors.text }]}>
+                    <Text
+                      style={[styles.locationDetailTitle, { color: colors.text }]}
+                      numberOfLines={1}
+                    >
                       {expense.location || 'Tagged Location'}
                     </Text>
-                    {expense.latitude && expense.longitude && (
-                      <Text style={[styles.locationDetailCoords, { color: colors.textMuted }]}>
+                    {expense.latitude != null && expense.longitude != null && (
+                      <Text
+                        style={[styles.locationDetailCoords, { color: colors.textMuted }]}
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.72}
+                      >
                         GPS: {Number(expense.latitude).toFixed(4)}, {Number(expense.longitude).toFixed(4)}
                       </Text>
                     )}
                   </View>
-                  {(expense.latitude && expense.longitude) || expense.location ? (
+                  {(expense.latitude != null && expense.longitude != null) || expense.location ? (
                     <TouchableOpacity
                       style={[styles.mapOpenBtn, { backgroundColor: colors.primary }]}
                       onPress={() => {
-                        if (expense.latitude && expense.longitude) {
+                        if (expense.latitude != null && expense.longitude != null) {
                           const lat = expense.latitude;
                           const lng = expense.longitude;
                           const label = encodeURIComponent(expense.location || expense.description || 'Expense Location');
@@ -1118,11 +1135,51 @@ export default function BillDetailScreen() {
                         }
                       }}
                     >
-                      <Ionicons name="map-outline" size={14} color={colors.textOnSilver || '#B5504F'} />
+                      <Ionicons name="map-outline" size={13} color={colors.textOnSilver || '#B5504F'} />
                       <Text style={[styles.mapOpenBtnText, { color: colors.textOnSilver || '#B5504F' }]}>View Map</Text>
                     </TouchableOpacity>
                   ) : null}
                 </View>
+
+                {expense.latitude != null &&
+                  expense.longitude != null &&
+                  Number.isFinite(Number(expense.latitude)) &&
+                  Number.isFinite(Number(expense.longitude)) && (
+                    <View style={styles.detailMapPreviewWrap}>
+                      <LocationMapView
+                        latitude={Number(expense.latitude)}
+                        longitude={Number(expense.longitude)}
+                        zoom={PICKER_MAP_ZOOM}
+                        height={88}
+                        borderRadius={9}
+                        interactive={false}
+                        showPin
+                        showAttribution
+                        onPress={() => {
+                          setExpenseMapZoom(PICKER_MAP_ZOOM);
+                          setExpenseMapResetKey(k => k + 1);
+                          setShowExpenseMapSheet(true);
+                        }}
+                      >
+                        <View
+                          style={[
+                            styles.detailMapExpandPill,
+                            {
+                              backgroundColor: isDark
+                                ? 'rgba(15, 23, 42, 0.80)'
+                                : 'rgba(255, 255, 255, 0.90)',
+                            },
+                          ]}
+                          pointerEvents="none"
+                        >
+                          <Ionicons name="expand-outline" size={11} color={colors.text} />
+                          <Text style={[styles.detailMapExpandText, { color: colors.text }]}>
+                            Tap to expand
+                          </Text>
+                        </View>
+                      </LocationMapView>
+                    </View>
+                  )}
               </View>
             </>
           )}
@@ -2066,6 +2123,96 @@ export default function BillDetailScreen() {
         subtitle="Select who you want to move this bill to"
         currentEntityId={tripId}
       />
+
+      {/* In-App Expandable Expense Location Map Sheet */}
+      <DraggableBottomSheet
+        visible={showExpenseMapSheet}
+        onClose={() => setShowExpenseMapSheet(false)}
+        sheetStyle={{
+          maxWidth: 640,
+          alignSelf: 'center',
+          width: '100%',
+          backgroundColor: colors.card,
+          paddingHorizontal: 16,
+        }}
+      >
+        <View style={styles.mapSheetBody}>
+          <View style={styles.mapSheetHeader}>
+            <View style={{ flex: 1, marginRight: 10 }}>
+              <Text style={[styles.mapSheetTitle, { color: colors.text }]} numberOfLines={1}>
+                {expense?.location || 'Expense Location'}
+              </Text>
+              {expense?.latitude != null && expense?.longitude != null && (
+                <Text
+                  style={[styles.locationDetailCoords, { color: colors.textMuted }]}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                  minimumFontScale={0.72}
+                >
+                  GPS: {Number(expense.latitude).toFixed(5)}, {Number(expense.longitude).toFixed(5)}
+                </Text>
+              )}
+            </View>
+            <TouchableOpacity
+              style={[styles.mapSheetCloseBtn, { backgroundColor: colors.inputBackground }]}
+              onPress={() => setShowExpenseMapSheet(false)}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            >
+              <Ionicons name="close" size={18} color={colors.textSecondary} />
+            </TouchableOpacity>
+          </View>
+
+          {expense?.latitude != null &&
+            expense?.longitude != null &&
+            Number.isFinite(Number(expense.latitude)) &&
+            Number.isFinite(Number(expense.longitude)) && (
+              <LocationMapView
+                key={`detail_map_${expenseMapResetKey}`}
+                latitude={Number(expense.latitude)}
+                longitude={Number(expense.longitude)}
+                markerCoords={{
+                  latitude: Number(expense.latitude),
+                  longitude: Number(expense.longitude),
+                }}
+                zoom={expenseMapZoom}
+                height={300}
+                borderRadius={14}
+                interactive
+                showControls
+                showPin
+                showAttribution
+                onZoomChange={setExpenseMapZoom}
+                onRecenterPress={() => {
+                  setExpenseMapZoom(PICKER_MAP_ZOOM);
+                  setExpenseMapResetKey(k => k + 1);
+                }}
+              />
+            )}
+
+          <TouchableOpacity
+            style={[styles.mapSheetOpenExternalBtn, { backgroundColor: colors.primary }]}
+            onPress={() => {
+              if (expense?.latitude != null && expense?.longitude != null) {
+                const lat = expense.latitude;
+                const lng = expense.longitude;
+                const label = encodeURIComponent(expense.location || expense.description || 'Expense Location');
+                const url = Platform.select({
+                  ios: `maps:0,0?q=${label}@${lat},${lng}`,
+                  android: `geo:0,0?q=${lat},${lng}(${label})`,
+                  default: `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`,
+                });
+                if (url) openPrivateMedia(url).catch(() => {});
+              }
+            }}
+            activeOpacity={0.85}
+          >
+            <Ionicons name="navigate-outline" size={16} color={colors.textOnSilver || '#B5504F'} />
+            <Text style={[styles.mapSheetOpenExternalText, { color: colors.textOnSilver || '#B5504F' }]}>
+              Open in Maps
+            </Text>
+          </TouchableOpacity>
+        </View>
+      </DraggableBottomSheet>
     </View>
   );
 }
@@ -2553,39 +2700,93 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '800',
   },
+  locationCompactCard: {
+    padding: 10,
+  },
   locationViewRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 4,
+    paddingVertical: 1,
   },
   locationDetailIconBox: {
-    width: 38,
-    height: 38,
-    borderRadius: 10,
+    width: 32,
+    height: 32,
+    borderRadius: 9,
     justifyContent: 'center',
     alignItems: 'center',
-    marginRight: 12,
+    marginRight: 9,
   },
   locationDetailTitle: {
-    fontSize: 15,
+    fontSize: 13.5,
     fontWeight: '700',
   },
   locationDetailCoords: {
-    fontSize: 12,
-    marginTop: 2,
+    fontSize: 11,
+    marginTop: 1,
+    fontVariant: ['tabular-nums'],
   },
   mapOpenBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
     borderRadius: 8,
   },
   mapOpenBtnText: {
     color: '#FFFFFF',
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: '700',
+  },
+  detailMapPreviewWrap: {
+    marginTop: 8,
+  },
+  detailMapExpandPill: {
+    position: 'absolute',
+    right: 6,
+    bottom: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 999,
+  },
+  detailMapExpandText: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  mapSheetBody: {
+    paddingBottom: 8,
+    gap: 12,
+  },
+  mapSheetHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  mapSheetTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+  },
+  mapSheetCloseBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mapSheetOpenExternalBtn: {
+    height: 44,
+    borderRadius: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+  },
+  mapSheetOpenExternalText: {
+    fontSize: 14,
+    fontWeight: '800',
   },
   locationEditCard: {
     borderRadius: 12,

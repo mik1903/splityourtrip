@@ -36,7 +36,8 @@ export interface OutboxMessageItem {
     | 'system'
     | 'payment_claim'
     | 'payment_settlement'
-    | 'payment_request';
+    | 'payment_request'
+    | 'location_suggestion';
   chatType: 'group' | 'individual';
   mediaData?: OutboxMediaData;
   payload?: any;

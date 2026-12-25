@@ -4,6 +4,13 @@ import { Keyboard, Alert, Pressable, ScrollView, Text, TextInput, View } from 'r
 import type { Trip, TripMember } from '../types/database';
 import { useTheme } from '../theme/useThemeStore';
 import { useResponsive } from '../theme/responsive';
+import LocationMapView from './LocationMapView';
+import LocationPickerModal from './LocationPickerModal';
+import {
+  savePollLocationMeta,
+  saveTripRouteMeta,
+  type SavedLocationMeta,
+} from '../services/tripRouteService';
 
 type Poll = { id: string; question: string; votes: Record<string, boolean> };
 type Choice = {
@@ -59,6 +66,9 @@ export default function GroupPlanner({
   const [selection, setSelection] = useState<string[]>([]);
   const [source, setSource] = useState<string>();
   const [editing, setEditing] = useState(false);
+  const [pollLocation, setPollLocation] = useState<SavedLocationMeta | null>(null);
+  const [tripLocation, setTripLocation] = useState<SavedLocationMeta | null>(null);
+  const [locationPickerTarget, setLocationPickerTarget] = useState<'poll' | 'trip' | null>(null);
   const scroll = useRef<ScrollView>(null);
 
   const run = useCallback(
@@ -70,12 +80,43 @@ export default function GroupPlanner({
       try {
         const data = await request(action, params);
         if (action === 'create' && data.trip) {
+          if (tripLocation) {
+            await saveTripRouteMeta(data.trip, {
+              destination_location: tripLocation.name,
+              destination_latitude: tripLocation.latitude,
+              destination_longitude: tripLocation.longitude,
+              route_stops: [
+                {
+                  id: `stop_${Date.now().toString(36)}`,
+                  name: tripLocation.name,
+                  address: tripLocation.address || null,
+                  latitude: tripLocation.latitude,
+                  longitude: tripLocation.longitude,
+                  order: 0,
+                },
+              ],
+            });
+          }
           setEditing(false);
           setName('');
+          setTripLocation(null);
           open(data.trip);
         } else {
           setPlan(data);
           if (action === 'ask' || action === 'post_choice') {
+            if (pollLocation) {
+              const titleText = String(params.title || '').trim();
+              const matchedPoll =
+                action === 'ask'
+                  ? (data.polls || []).find(p => p.question === titleText)
+                  : (data.choices || []).find(ch => ch.question === titleText);
+              if (matchedPoll?.id) {
+                await savePollLocationMeta(matchedPoll.id, pollLocation);
+              }
+              if (titleText) {
+                await savePollLocationMeta(`${id}:q:${titleText.toLowerCase()}`, pollLocation);
+              }
+            }
             setTripFirst(action === 'ask');
             resetDraft();
             onPosted?.(data);
@@ -95,7 +136,7 @@ export default function GroupPlanner({
         setBusy(false);
       }
     },
-    [id, request, open, onPosted, close]
+    [id, request, open, onPosted, close, pollLocation, tripLocation]
   );
 
   React.useEffect(() => {
@@ -154,6 +195,7 @@ export default function GroupPlanner({
     setSelection(ids);
     setSource(p?.id);
     setName('');
+    setTripLocation(null);
     setEditing(true);
     scroll.current?.scrollTo({ y: 0 });
   }
@@ -190,6 +232,7 @@ export default function GroupPlanner({
     setMultiple(true);
     setOptions(['', '']);
     setQuestion('');
+    setPollLocation(null);
     setError('');
     scroll.current?.scrollTo({ y: 0 });
   }
@@ -257,6 +300,73 @@ export default function GroupPlanner({
           {toggle('Allow multiple answers', multiple, setMultiple)}
         </>
       )}
+
+      {/* Optional Map Location Picker for Poll */}
+      <View style={{ gap: 8, marginTop: 4 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+          <Text style={{ color: c.textSecondary, fontWeight: '600' }}>Location on Map (Optional)</Text>
+          {pollLocation && (
+            <Pressable onPress={() => setPollLocation(null)}>
+              <Text style={{ color: c.danger, fontSize: scaleFont(13), fontWeight: '600' }}>Remove</Text>
+            </Pressable>
+          )}
+        </View>
+        {pollLocation ? (
+          <View style={{ gap: 8, borderRadius: 12, padding: 10, backgroundColor: c.inputBackground, borderWidth: 1, borderColor: c.border }}>
+            <LocationMapView
+              latitude={pollLocation.latitude}
+              longitude={pollLocation.longitude}
+              markerCoords={{ latitude: pollLocation.latitude, longitude: pollLocation.longitude }}
+              zoom={14}
+              height={110}
+              borderRadius={10}
+              showControls={false}
+              onPress={() => setLocationPickerTarget('poll')}
+            />
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <Ionicons name="location" size={16} color={c.primary} />
+              <View style={{ flex: 1 }}>
+                <Text style={{ color: c.text, fontWeight: '700', fontSize: scaleFont(14) }} numberOfLines={1}>
+                  {pollLocation.name}
+                </Text>
+                {!!pollLocation.address && (
+                  <Text style={{ color: c.textSecondary, fontSize: scaleFont(12) }} numberOfLines={1}>
+                    {pollLocation.address}
+                  </Text>
+                )}
+              </View>
+              <Pressable onPress={() => setLocationPickerTarget('poll')} style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: c.cardSecondary }}>
+                <Text style={{ color: c.primary, fontWeight: '600', fontSize: scaleFont(12) }}>Change</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : (
+          <Pressable
+            accessibilityRole="button"
+            disabled={busy}
+            onPress={() => {
+              Keyboard.dismiss();
+              setLocationPickerTarget('poll');
+            }}
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 8,
+              minHeight: 44,
+              borderRadius: 12,
+              backgroundColor: c.inputBackground,
+              borderWidth: 1,
+              borderColor: c.border,
+            }}
+          >
+            <Ionicons name="map-outline" size={18} color={c.primary} />
+            <Text style={{ color: c.primary, fontWeight: '600', fontSize: scaleFont(14) }}>
+              Select Location on Map
+            </Text>
+          </Pressable>
+        )}
+      </View>
     </>
   );
 
@@ -474,6 +584,31 @@ export default function GroupPlanner({
                   placeholderTextColor={c.textMuted}
                   onChangeText={setName}
                 />
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={busy}
+                  onPress={() => setLocationPickerTarget('trip')}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: 12,
+                    borderRadius: 12,
+                    backgroundColor: c.inputBackground,
+                    borderWidth: 1,
+                    borderColor: c.border,
+                  }}
+                >
+                  <Ionicons name={tripLocation ? 'location' : 'map-outline'} size={18} color={c.primary} />
+                  <Text style={{ flex: 1, color: tripLocation ? c.text : c.primary, fontWeight: '600', fontSize: scaleFont(14) }} numberOfLines={1}>
+                    {tripLocation ? tripLocation.name : 'Select destination on map (Optional)'}
+                  </Text>
+                  {tripLocation && (
+                    <Pressable onPress={() => setTripLocation(null)}>
+                      <Ionicons name="close-circle" size={18} color={c.textMuted} />
+                    </Pressable>
+                  )}
+                </Pressable>
                 {people
                   .filter(m => !source || selection.includes(m.id))
                   .map(m => {
@@ -552,6 +687,26 @@ export default function GroupPlanner({
           </>
         )}
       </ScrollView>
+      {locationPickerTarget && (
+        <LocationPickerModal
+          visible
+          onClose={() => setLocationPickerTarget(null)}
+          mode="location"
+          title={locationPickerTarget === 'trip' ? 'Select Trip Destination' : 'Select Poll Location'}
+          initialLocation={locationPickerTarget === 'trip' ? tripLocation : pollLocation}
+          onConfirmLocation={sel => {
+            if (sel.latitude === null || sel.longitude === null) return;
+            const meta: SavedLocationMeta = {
+              name: sel.title || sel.label,
+              address: sel.subtitle || null,
+              latitude: sel.latitude,
+              longitude: sel.longitude,
+            };
+            if (locationPickerTarget === 'trip') setTripLocation(meta);
+            else setPollLocation(meta);
+          }}
+        />
+      )}
     </View>
   );
 }

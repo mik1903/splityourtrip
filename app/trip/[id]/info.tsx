@@ -48,9 +48,10 @@ import { useResponsive } from '../../../src/theme/responsive';
 import TripCoverBadge from '../../../src/components/TripCoverBadge';
 import { DraggableBottomSheet } from '../../../src/components/DraggableBottomSheet';
 import { useUpiPaymentStore } from '../../../src/features/settlements/useUpiPaymentStore';
-import { TripMember } from '../../../src/types/database';
+import { TripMember, TripRouteStop } from '../../../src/types/database';
+import TripMapAnalysis from '../../../src/components/TripMapAnalysis';
 
-type InfoTabKey = 'expenses' | 'members' | 'balances' | 'settle';
+type InfoTabKey = 'expenses' | 'route' | 'members' | 'balances' | 'settle';
 
 const PAGE_SIZE = 10;
 
@@ -79,6 +80,7 @@ export default function TripInfoScreen() {
     generateInviteCode,
     findOrCreateFriendSplitTrip,
     getOrCreatePersonalTrip,
+    updateTrip,
   } = useTripStore();
   const {
     contacts: storeContacts,
@@ -87,7 +89,7 @@ export default function TripInfoScreen() {
   } = useContactsStore();
 
   const initialTab: InfoTabKey =
-    tab === 'expenses' || tab === 'balances' || tab === 'settle' || tab === 'members'
+    tab === 'expenses' || tab === 'route' || tab === 'balances' || tab === 'settle' || tab === 'members'
       ? (tab as InfoTabKey)
       : 'expenses';
   const [activeTab, setActiveTab] = useState<InfoTabKey>(initialTab);
@@ -187,7 +189,7 @@ export default function TripInfoScreen() {
     useCallback(() => {
       navLockRef.current = false;
       setActiveActionId(null);
-      if (tab === 'expenses' || tab === 'balances' || tab === 'settle' || tab === 'members') {
+      if (tab === 'expenses' || tab === 'route' || tab === 'balances' || tab === 'settle' || tab === 'members') {
         setActiveTab(tab as InfoTabKey);
       }
       if (id) {
@@ -893,7 +895,39 @@ export default function TripInfoScreen() {
         );
       })() : null}
 
-      {/* Segmented Tab Bar: Expenses | Members | Balances | Settle Up */}
+      {/* Post-Trip Map Analysis Callout Banner when trip ends */}
+      {!isFriendSplit && (trip.status === 'settled' || trip.status === 'archived') && activeTab !== 'route' && (
+        <TouchableOpacity
+          activeOpacity={0.88}
+          onPress={() => setActiveTab('route')}
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 10,
+            marginHorizontal: isSmall ? 12 : 16,
+            marginTop: 8,
+            paddingHorizontal: 12,
+            paddingVertical: 10,
+            borderRadius: 12,
+            backgroundColor: isDark ? 'rgba(16, 185, 129, 0.14)' : '#ECFDF5',
+            borderWidth: 1,
+            borderColor: '#10B981',
+          }}
+        >
+          <Ionicons name="map" size={20} color="#10B981" />
+          <View style={{ flex: 1 }}>
+            <Text style={{ color: colors.text, fontWeight: '700', fontSize: 13 }} numberOfLines={1}>
+              Trip Ended · View Route Expense Map
+            </Text>
+            <Text style={{ color: colors.textSecondary, fontSize: 11.5 }} numberOfLines={1}>
+              See spending pins & receipt photos along your route
+            </Text>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color="#10B981" />
+        </TouchableOpacity>
+      )}
+
+      {/* Segmented Tab Bar: Expenses | Map | Members | Balances | Settle Up */}
       <View
         style={[
           styles.tabBar,
@@ -925,6 +959,34 @@ export default function TripInfoScreen() {
             Expenses ({effectiveExpenses.length})
           </Text>
         </TouchableOpacity>
+
+        {!isFriendSplit && (
+          <TouchableOpacity
+            style={[
+              styles.tabItem,
+              activeTab === 'route' && [styles.tabActive, { borderBottomColor: colors.primary }],
+            ]}
+            onPress={() => setActiveTab('route')}
+          >
+            <Ionicons
+              name="map-outline"
+              size={16}
+              color={activeTab === 'route' ? colors.primary : colors.textSecondary}
+            />
+            <Text
+              style={[
+                styles.tabText,
+                { color: activeTab === 'route' ? colors.primary : colors.textSecondary },
+                activeTab === 'route' && styles.tabTextActive,
+              ]}
+              numberOfLines={1}
+              adjustsFontSizeToFit={true}
+              minimumFontScale={0.75}
+            >
+              Map
+            </Text>
+          </TouchableOpacity>
+        )}
 
         <TouchableOpacity
           style={[
@@ -1004,6 +1066,19 @@ export default function TripInfoScreen() {
           </Text>
         </TouchableOpacity>
       </View>
+
+      {/* TAB: ROUTE & EXPENSE MAP ANALYSIS */}
+      {activeTab === 'route' && !isFriendSplit && (
+        <TripMapAnalysis
+          trip={trip}
+          expenses={effectiveExpenses}
+          memberNamesMap={memberNamesMap}
+          onUpdateRouteStops={async (nextStops: TripRouteStop[]) => {
+            if (!id) return;
+            await updateTrip(id, { route_stops: nextStops });
+          }}
+        />
+      )}
 
       {/* TAB 0: EXPENSES (Paginated by 10, single loading indicator, tap opens expense details) */}
       {activeTab === 'expenses' && (

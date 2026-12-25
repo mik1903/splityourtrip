@@ -96,10 +96,13 @@ import { useUpiPaymentStore } from '../features/settlements/useUpiPaymentStore';
 import { isTripBlockedBilateral } from '../services/blockService';
 import { expenseCardSplit, splitLabel } from '../services/split';
 import { dedupeDisputeMessages, getMessageDisputeKind } from '../services/disputeMessage';
-import { TripMessage, TripMember, PaymentMode } from '../types/database';
+import { TripMessage, TripMember, PaymentMode, LocationSuggestionData } from '../types/database';
 import { scaleFont, moderateScale, isSmallDevice } from '../theme/responsive';
 import { useNotificationStore } from '../features/notifications/useNotificationStore';
 import ChatMediaGalleryModal, { ChatMediaItem } from './ChatMediaGalleryModal';
+import LocationPickerModal from './LocationPickerModal';
+import LocationSuggestionCard from './LocationSuggestionCard';
+import { addStopToTripRouteLocal } from '../services/tripRouteService';
 
 const PAGE_SIZE = 30;
 
@@ -185,6 +188,7 @@ export default function ChatView({
     addExpense,
     disputeExpense,
     resolveExpenseDispute,
+    updateTrip,
   } = useTripStore();
   const {
     contacts,
@@ -277,6 +281,7 @@ export default function ChatView({
     setPlanning(undefined);
   },[]);
   const [attachmentModalVisible, setAttachmentModalVisible] = useState(false);
+  const [locationSuggestionModalVisible, setLocationSuggestionModalVisible] = useState(false);
   const [galleryVisible, setGalleryVisible] = useState(false);
   const [galleryInitialIndex, setGalleryInitialIndex] = useState(0);
   const [fallbackMediaItems, setFallbackMediaItems] = useState<ChatMediaItem[]>([]);
@@ -3106,6 +3111,62 @@ export default function ChatView({
 
           const isFromOther = !isGroup ? !isMine : false;
 
+          const handleAddSuggestedStopToRoute = async (suggestion: LocationSuggestionData) => {
+            try {
+              const updatedStops = await addStopToTripRouteLocal(tripId, {
+                name: suggestion.name,
+                address: suggestion.address || null,
+                latitude: suggestion.latitude,
+                longitude: suggestion.longitude,
+                note: suggestion.note || null,
+              });
+              await updateTrip(tripId, { route_stops: updatedStops });
+              useNotificationStore.getState().addNotification({
+                type: 'message',
+                title: 'Added to Route',
+                message: `"${suggestion.name}" was added to the trip route.`,
+                tripId,
+              });
+            } catch {
+              Alert.alert('Error', 'Could not add location to route.');
+            }
+          };
+
+          // 0.5 Location Suggestion Card Message
+          if (item.type === 'location_suggestion') {
+            let locPayload: any = item.payload || null;
+            if (!locPayload && item.content && item.content.startsWith('{')) {
+              try {
+                locPayload = JSON.parse(item.content);
+              } catch {}
+            }
+            const lat = Number(locPayload?.latitude);
+            const lng = Number(locPayload?.longitude);
+            if (locPayload && Number.isFinite(lat) && Number.isFinite(lng)) {
+              const suggestionData: LocationSuggestionData = {
+                name: locPayload.name || item.message || 'Suggested Location',
+                address: locPayload.address || null,
+                latitude: lat,
+                longitude: lng,
+                category: locPayload.category || 'place',
+                note: locPayload.note || null,
+                place_type: locPayload.place_type || null,
+              };
+              return wrapWithDateHeader(
+                <LocationSuggestionCard
+                  data={suggestionData}
+                  isMine={isMine}
+                  isGroup={isGroup}
+                  senderName={resolveSenderName(item)}
+                  timeText={formatTime(item.created_at)}
+                  ticks={isMine ? renderMessageTicks(item, isMine) : undefined}
+                  canAddToRoute={Boolean(currentTrip && currentTrip.trip_type !== 'friend_split')}
+                  onAddToRoute={handleAddSuggestedStopToRoute}
+                />
+              );
+            }
+          }
+
           // 1. Photo Message
           const photoUrl =
             item.media_url ||
@@ -4996,6 +5057,21 @@ export default function ChatView({
                 <Text style={[styles.attachLabel, { color: colors.text }]} numberOfLines={1}>Request Money</Text>
               </TouchableOpacity>
 
+              {/* 7. Location Suggestion */}
+              <TouchableOpacity
+                style={styles.attachmentItem}
+                activeOpacity={0.7}
+                onPress={() => {
+                  setAttachmentModalVisible(false);
+                  setTimeout(() => setLocationSuggestionModalVisible(true), 120);
+                }}
+              >
+                <View style={[styles.attachCircle, { backgroundColor: '#EF4444' }]}>
+                  <Ionicons name="location" size={26} color="#FFFFFF" />
+                </View>
+                <Text style={[styles.attachLabel, { color: colors.text }]} numberOfLines={1}>Location</Text>
+              </TouchableOpacity>
+
               {supportsPolls && (
                 <TouchableOpacity
                   style={styles.attachmentItem}
@@ -5011,6 +5087,29 @@ export default function ChatView({
             </View>
           </>}
         </StandardBottomSheet>
+      )}
+
+      {locationSuggestionModalVisible && (
+        <LocationPickerModal
+          visible={locationSuggestionModalVisible}
+          onClose={() => setLocationSuggestionModalVisible(false)}
+          mode="suggestion"
+          onConfirmSuggestion={async suggestion => {
+            const payload = JSON.stringify({
+              type: 'location_suggestion',
+              text: `📍 ${suggestion.name}${suggestion.note ? ` — ${suggestion.note}` : ''}`,
+              ...suggestion,
+            });
+            await sendMessage(
+              tripId,
+              currentUserId,
+              currentUserName,
+              payload,
+              undefined,
+              isGroup ? 'group' : 'individual'
+            );
+          }}
+        />
       )}
 
       {/* 1. Pay with Screenshot Modal */}
