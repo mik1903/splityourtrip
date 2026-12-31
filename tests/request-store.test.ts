@@ -208,4 +208,34 @@ describe('useRequestStore (Expense-tab architecture parity)', () => {
     expect(mockRemoveChannel).toHaveBeenCalledTimes(1);
     jest.useRealTimers();
   });
+
+  test.each(['payment_claim', 'payment_settlement'])(
+    'a pending %s from another member, and its later acceptance, refresh Requests',
+    async type => {
+      jest.useFakeTimers();
+      const unsub = useRequestStore.getState().subscribeRequestsRealtime('user-a');
+      const receive = async (event: string, status: string) => {
+        mockChannelHandlers
+          .find(h => h.table === 'trip_messages' && h.event === event)!
+          .cb({ new: { id: 'card', message: JSON.stringify({ type, status, amountPaise: 30000 }) } });
+        await jest.advanceTimersByTimeAsync(1300);
+      };
+      try {
+        const claim = makePayment('card', { kind: 'claim', amount: 30000 });
+        mockExecute.mockResolvedValueOnce({ viewer: 'user-a', items: [claim] });
+        await receive('INSERT', 'pending');
+        expect(useRequestStore.getState().items).toEqual([claim]);
+        expect(useRequestStore.getState().count).toBe(1);
+
+        const accepted = { ...claim, state: 'accepted', bucket: 'done' };
+        mockExecute.mockResolvedValueOnce({ viewer: 'user-a', items: [accepted] });
+        await receive('UPDATE', 'accepted');
+        expect(useRequestStore.getState().items).toEqual([accepted]);
+        expect(useRequestStore.getState().count).toBe(0);
+      } finally {
+        unsub();
+        jest.useRealTimers();
+      }
+    }
+  );
 });

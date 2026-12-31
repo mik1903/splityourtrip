@@ -438,6 +438,59 @@ function cleanExtractedDescription(raw: string, tripName?: string): string {
   return candidate.charAt(0).toUpperCase() + candidate.slice(1);
 }
 
+const PAYER_PHRASES: Array<{ words: string[]; nameFollows: boolean }> = [
+  { words: ['paid', 'by'], nameFollows: true },
+  { words: ['ne', 'pay', 'kiya'], nameFollows: false },
+  { words: ['ne', 'diya'], nameFollows: false },
+  { words: ['e', 'apya'], nameFollows: false },
+  { words: ['e', 'pay', 'karyu'], nameFollows: false },
+  { words: ['ने', 'दिया'], nameFollows: false },
+  { words: ['એ', 'આપ્યા'], nameFollows: false },
+];
+
+/**
+ * Finds the member named in a payer phrase such as "paid by Ravi" or "Ravi ne diya".
+ * Also returns the text without that phrase, because paying does not make someone a split participant.
+ */
+function findNamedPayer(cleanLower: string, members: TripMember[]): { member: TripMember; splitText: string } | null {
+  const words = cleanLower.split(' ');
+  const fullName = (m: TripMember) => cleanText(m.display_name).toLowerCase();
+  const hasNameWord = (m: TripMember, word: string) => fullName(m).split(' ').includes(word);
+
+  for (const phrase of PAYER_PHRASES) {
+    for (let start = 0; start < words.length; start++) {
+      if (!phrase.words.every((word, offset) => words[start + offset] === word)) continue;
+
+      const step = phrase.nameFollows ? 1 : -1;
+      let nameEnd = phrase.nameFollows ? start + phrase.words.length : start - 1;
+      const nameStart = nameEnd;
+      const spoken = words[nameStart];
+      if (!spoken || spoken.length < 2) continue;
+
+      const exact = members.filter(m => hasNameWord(m, spoken));
+      let candidates = exact.length > 0 ? exact : members.filter(m => matchesContactName(spoken, m.display_name));
+
+      // Take in the rest of a multi-word name ("Ravi Sharma") while it still fits a candidate.
+      while (candidates.length > 0) {
+        const nextWord = words[nameEnd + step];
+        const narrowed = nextWord ? candidates.filter(m => hasNameWord(m, nextWord)) : [];
+        if (narrowed.length === 0) break;
+        candidates = narrowed;
+        nameEnd += step;
+      }
+
+      const from = Math.min(start, nameEnd);
+      const to = Math.max(start + phrase.words.length - 1, nameEnd);
+      const spokenName = words.slice(Math.min(nameStart, nameEnd), Math.max(nameStart, nameEnd) + 1).join(' ');
+      const member = candidates.length === 1 ? candidates[0] : candidates.find(m => fullName(m) === spokenName);
+      if (member) {
+        return { member, splitText: [...words.slice(0, from), ...words.slice(to + 1)].join(' ') };
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Parses spoken voice text in English, Hindi, Gujarati, or Hinglish
  * and extracts expense details matching active trips and members.
@@ -478,6 +531,7 @@ export function parseVoiceExpense(
   let paidByMemberId: string | null = currentMember ? currentMember.id : null;
   let paidByMemberName: string | null = currentMember ? 'You' : null;
 
+  const namedPayer = findNamedPayer(cleanLower, tripMembers);
   const isPaidByMe =
     // English
     cleanLower.includes('paid by me') ||
@@ -510,35 +564,12 @@ export function parseVoiceExpense(
     clean.includes('મેં પે કર્યું') ||
     clean.includes('મારા તરફથી');
 
-  if (isPaidByMe) {
-    if (currentMember) {
-      paidByMemberId = currentMember.id;
-      paidByMemberName = 'You';
-    }
-  } else {
-    // Check if another member is named as payer
-    let matchedOtherPayer: TripMember | null = null;
-    for (const m of tripMembers) {
-      const mClean = cleanText(m.display_name).toLowerCase().replace(/\s*\(you\)\s*/, '');
-      if (mClean.length < 2) continue;
-      if (
-        cleanLower.includes(`paid by ${mClean}`) ||
-        cleanLower.includes(`${mClean} ne pay kiya`) ||
-        cleanLower.includes(`${mClean} ne diya`) ||
-        cleanLower.includes(`${mClean} e apya`) ||
-        cleanLower.includes(`${mClean} e pay karyu`) ||
-        clean.includes(`${mClean} ने दिया`) ||
-        clean.includes(`${mClean} એ આપ્યા`)
-      ) {
-        matchedOtherPayer = m;
-        break;
-      }
-    }
-
-    if (matchedOtherPayer) {
-      paidByMemberId = matchedOtherPayer.id;
-      paidByMemberName = matchedOtherPayer.display_name;
-    }
+  if (namedPayer) {
+    paidByMemberId = namedPayer.member.id;
+    paidByMemberName = namedPayer.member.display_name;
+  } else if (isPaidByMe && currentMember) {
+    paidByMemberId = currentMember.id;
+    paidByMemberName = 'You';
   }
 
   // 4. MATCH SPLIT PARTICIPANTS
@@ -563,8 +594,15 @@ export function parseVoiceExpense(
     clean.includes('બધા માં') ||
     clean.includes('બધા વચ્ચે');
 
+  // The payer joins the split only if named outside the payer phrase, or if the split names
+  // nobody else and points back to them ("paid by Ravi, split with me").
+  const splitText = namedPayer ? namedPayer.splitText : cleanLower;
+  const splitsWithPayer =
+    namedPayer !== null &&
+    /\b(?:(?:with|between|among)\s+(?:just\s+|only\s+|both\s+)?(?:me|myself|him|her|them|us)|mere\s+(?:saath|sath))\b/i.test(splitText);
+
   // Check if user specified an exception clause (e.g. "split with all except Rahul", "everyone except Amit")
-  const exceptMatch = cleanLower.match(/\b(?:except|excluding|chhodine|chodke|ko\s+chodkar|without)\s+([a-z0-9\s,and&]+)/i);
+  const exceptMatch = splitText.match(/\b(?:except|excluding|chhodine|chodke|ko\s+chodkar|without)\s+([a-z0-9\s,and&]+)/i);
   const excludedText = exceptMatch && exceptMatch[1] ? exceptMatch[1].toLowerCase() : '';
 
   // Check if specific member names or target partners are mentioned in split context
@@ -588,12 +626,15 @@ export function parseVoiceExpense(
 
     // Check if this member is mentioned in the prompt
     const matchesMember =
-      (firstName.length >= 2 && cleanLower.includes(firstName)) ||
-      cleanLower.split(/\s+/).some(word => word.length >= 2 && matchesContactName(word, mNormalized));
+      (firstName.length >= 2 && splitText.includes(firstName)) ||
+      splitText.split(/\s+/).some(word => word.length >= 2 && matchesContactName(word, mNormalized));
 
     if (matchesMember) {
       matchedSpecificMembers.push(m);
     }
+  }
+  if (namedPayer && splitsWithPayer && matchedSpecificMembers.length === 0) {
+    matchedSpecificMembers.push(namedPayer.member);
   }
 
   const selectedParticipantIds: string[] = [];

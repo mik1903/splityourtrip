@@ -61,6 +61,8 @@ export interface Trip {
   updated_at?: string;
   /** Budget per person in Paise (integer). 0 or undefined = no budget set. */
   budget_per_person_paise?: number | null;
+  /** Device only: the server has not confirmed this budget (or its removal) yet. */
+  budget_pending?: boolean;
   /** Primary trip destination selected on map */
   destination_location?: string | null;
   destination_latitude?: number | null;

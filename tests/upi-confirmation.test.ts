@@ -1,9 +1,10 @@
 import { beforeEach, expect, jest, test } from '@jest/globals';
+import { Alert, Linking } from 'react-native';
 import { activateAccount } from '../src/lib/accountScope';
 import { useUpiPaymentStore, type PendingUpiPayment } from '../src/features/settlements/useUpiPaymentStore';
 
 const mockExpense = jest.fn(async (_row: Record<string,unknown>) => true);
-const mockMessage = jest.fn(async () => true);
+const mockMessage = jest.fn(async (..._args: unknown[]) => true);
 const mockUpload = jest.fn(async () => 'https://fixture.invalid/proof.jpg');
 const mockRecord = jest.fn(async () => ({ error: null }));
 const mockNotify = jest.fn();
@@ -12,6 +13,9 @@ let mockUser = 'alex';
 type AuthState = { user: { id: string } };
 const mockAuthListeners = new Set<(next: AuthState, previous: AuthState) => void>();
 let mockId = 0;
+type MockTrip = { id: string; trip_type: string; currency?: string };
+let mockTrips: MockTrip[] = [];
+let mockExpenses: { trip_id: string; currency?: string }[] = [];
 jest.mock('react-native', () => ({
   AppState: { currentState: 'active', addEventListener: () => ({ remove: jest.fn() }) },
   Linking: { canOpenURL: async () => true, openURL: jest.fn() }, Alert: { alert: jest.fn() },
@@ -29,7 +33,7 @@ jest.mock('../src/features/trips/useTripStore', () => ({
   generateUUID: () => 'uuid-' + ++mockId,
   useTripStore: { getState: () => ({
     addExpense: mockExpense, sendMessage: mockMessage, loadTripDetails: async () => {}, fetchTrips: async () => {},
-    trips: [{id: 'uuid-trip', trip_type: 'group'}],
+    trips: mockTrips, activeTrip: null, expenses: mockExpenses,
   }) },
 }));
 jest.mock('../src/features/auth/useAuthStore', () => ({ useAuthStore: {
@@ -49,6 +53,8 @@ beforeEach(() => {
   mockUser = 'alex';
   activateAccount('alex');
   mockStorage.clear();
+  mockTrips = [{ id: 'uuid-trip', trip_type: 'group' }];
+  mockExpenses = [];
   jest.clearAllMocks();
   useUpiPaymentStore.setState({ pendingPayment: pending(), showConfirmModal: true, isSubmitting: false });
 });
@@ -128,4 +134,46 @@ test('restoring an account before the auth profile is ready preserves its own pe
   expect(state().pendingPayment).toEqual(next);
   expect(state().showConfirmModal).toBe(true);
   expect(mockExpense).not.toHaveBeenCalled();
+});
+
+test('a UPI payment started from a request keeps its link through to the settlement card', async () => {
+  useUpiPaymentStore.setState({ pendingPayment: null, showConfirmModal: false });
+  await state().startUpiPayment({
+    amountPaise: 30000, receiverName: 'Bea', fromMemberId: 'a', toMemberId: 'b', tripId: 'uuid-trip', requestId: 'uuid-request',
+  });
+  expect(await state().confirmAndSettle()).toBe(true);
+  expect(JSON.parse(String(mockMessage.mock.calls[0][3]))).toMatchObject({
+    type: 'payment_settlement', status: 'accepted', requestId: 'uuid-request',
+  });
+});
+
+const debt = {
+  tripId: 'uuid-trip', amountPaise: 3000, fromMemberId: 'asha', toMemberId: 'ravi', receiverName: 'Ravi',
+};
+const startFresh = () => {
+  useUpiPaymentStore.setState({ pendingPayment: null, showConfirmModal: false });
+  return state().startUpiPayment(debt);
+};
+
+test.each([
+  ['the trip is in USD', () => { mockTrips[0].currency = 'USD'; }],
+  ['a bill in an INR trip is in USD', () => { mockExpenses = [{ trip_id: 'uuid-trip', currency: 'USD' }]; }],
+  ['the trip is not loaded', () => { mockTrips = []; }],
+])('UPI is refused before any payment starts when %s', async (_case, arrange) => {
+  arrange();
+  expect(await startFresh()).toBe(false);
+  expect(Linking.openURL).not.toHaveBeenCalled();
+  expect(Alert.alert).toHaveBeenCalledTimes(1);
+  expect(state().pendingPayment).toBeNull();
+  expect(mockStorage.size).toBe(0);
+});
+
+test.each(['INR', undefined])('a rupee debt (%s) still opens UPI for the exact amount', async currency => {
+  mockTrips[0].currency = currency;
+  mockExpenses = [{ trip_id: 'uuid-trip', currency }, { trip_id: 'uuid-other', currency: 'USD' }];
+  expect(await startFresh()).toBe(true);
+  const url = String(jest.mocked(Linking.openURL).mock.calls[0][0]);
+  expect(url).toContain('am=30.00&cu=INR');
+  expect(state().pendingPayment).toMatchObject({ amountPaise: 3000, currency: 'INR' });
+  expect(Alert.alert).not.toHaveBeenCalled();
 });

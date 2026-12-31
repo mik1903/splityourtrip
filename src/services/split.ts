@@ -52,6 +52,20 @@ export function equalInputs(total: number, ids: string[]): Record<string, string
   return inputs;
 }
 
+// Fill only blank shares with what is left of the bill. A typed zero counts as
+// entered. Returns null when there is nothing left or no blank share to fill.
+export function distributeRemaining(
+  inputs: Record<string, string>,
+  total: number,
+  ids: string[]
+): Record<string, string> | null {
+  const blankIds = ids.filter(id => !inputs[id]?.trim());
+  const entered = ids.reduce((sum, id) => sum + inputPaise(inputs[id] ?? ''), 0);
+  const remaining = total - entered;
+  if (!blankIds.length || !Number.isSafeInteger(remaining) || remaining <= 0) return null;
+  return { ...inputs, ...equalInputs(remaining, blankIds) };
+}
+
 // For inconsistent legacy rows, keep the original participants. Apportion
 // by integer weights and award leftover paise in descending remainder order.
 // Use a stable member ID tie-break so Supabase row order cannot change a debt.

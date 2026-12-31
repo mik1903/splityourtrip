@@ -1,4 +1,4 @@
-import React, { useRef, useEffect } from 'react';
+import React, { useRef, useEffect, useState } from 'react';
 import {
   Modal,
   View,
@@ -11,6 +11,9 @@ import {
   ScrollView,
   Animated,
   PanResponder,
+  Keyboard,
+  Dimensions,
+  useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../theme/useThemeStore';
@@ -45,11 +48,31 @@ export const StandardBottomSheet: React.FC<StandardBottomSheetProps> = ({
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
   const panY = useRef(new Animated.Value(0)).current;
+  const { height: windowHeight } = useWindowDimensions();
+  const [androidKeyboardHeight, setAndroidKeyboardHeight] = useState(0);
+  const [overlayHeight, setOverlayHeight] = useState(0);
 
   useEffect(() => {
     if (visible) {
       panY.setValue(0);
     }
+  }, [visible]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android' || !visible) {
+      setAndroidKeyboardHeight(0);
+      return;
+    }
+    const showSub = Keyboard.addListener('keyboardDidShow', e => {
+      setAndroidKeyboardHeight(e.endCoordinates?.height || 0);
+    });
+    const hideSub = Keyboard.addListener('keyboardDidHide', () => {
+      setAndroidKeyboardHeight(0);
+    });
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
   }, [visible]);
 
   const handlePanResponder = useRef(
@@ -102,6 +125,22 @@ export const StandardBottomSheet: React.FC<StandardBottomSheetProps> = ({
   const customBottomExtra = paddingBottom != null ? Math.max(0, Number(paddingBottom) - 16) : 0;
   const safeBottomPadding = Math.max(insets.bottom, 16) + 16 + customBottomExtra;
 
+  // On Android, Modal statusBarTranslucent often does not shrink for the soft keyboard.
+  // Detect whether the overlay actually shrank before applying a manual keyboard offset.
+  const screenHeight = Dimensions.get('screen').height;
+  const modalAlreadyShrank =
+    overlayHeight > 0 &&
+    androidKeyboardHeight > 0 &&
+    overlayHeight < screenHeight - androidKeyboardHeight * 0.5;
+  const androidBottomOffset =
+    Platform.OS === 'android' && androidKeyboardHeight > 0 && !modalAlreadyShrank
+      ? androidKeyboardHeight
+      : 0;
+  const effectiveMaxHeight =
+    Platform.OS === 'android' && androidKeyboardHeight > 0
+      ? Math.max(220, (overlayHeight || windowHeight) - androidBottomOffset - insets.top - 16)
+      : maxHeight;
+
   return (
     <Modal
       visible={visible}
@@ -110,7 +149,14 @@ export const StandardBottomSheet: React.FC<StandardBottomSheetProps> = ({
       onRequestClose={onClose}
       statusBarTranslucent
     >
-      <View style={styles.overlayContainer} pointerEvents="box-none">
+      <View
+        style={styles.overlayContainer}
+        pointerEvents="box-none"
+        onLayout={e => {
+          const h = e.nativeEvent.layout.height;
+          if (h > 0 && h !== overlayHeight) setOverlayHeight(h);
+        }}
+      >
         {/* Backdrop: tap anywhere outside the sheet to dismiss */}
         <TouchableWithoutFeedback onPress={onClose}>
           <View style={styles.backdrop} />
@@ -128,7 +174,8 @@ export const StandardBottomSheet: React.FC<StandardBottomSheetProps> = ({
               {
                 backgroundColor: colors.card,
                 borderTopColor: colors.border,
-                maxHeight: maxHeight as any,
+                maxHeight: effectiveMaxHeight as any,
+                marginBottom: androidBottomOffset,
                 paddingHorizontal: horizontalPad,
                 paddingTop: topPad,
                 transform: [{ translateY: panY }],

@@ -30,7 +30,7 @@ import { isSupabaseConfigured } from '../lib/supabase';
 import { scaleFont, moderateScale, useResponsive } from '../theme/responsive';
 import TripCoverBadge from './TripCoverBadge';
 import { DraggableBottomSheet } from './DraggableBottomSheet';
-import { useUpiPaymentStore } from '../features/settlements/useUpiPaymentStore';
+import { checkUpiCurrency, useUpiPaymentStore } from '../features/settlements/useUpiPaymentStore';
 
 interface SettleUpModalProps {
   visible: boolean;
@@ -217,6 +217,7 @@ export default function SettleUpModal({
     setIsSubmitting(true);
     try {
       const { trip, payer, receiver } = await paymentDestination();
+      if (!checkUpiCurrency(trip.id)) return;
       onClose();
       await useUpiPaymentStore.getState().startUpiPayment({
         amountPaise,
@@ -226,7 +227,6 @@ export default function SettleUpModal({
         toMemberId: receiver.id,
         tripId: trip.id,
         tripName: trip.name,
-        currency: trip.currency || 'INR',
       });
     } catch (error) {
       Alert.alert('Payment unavailable', error instanceof Error ? error.message : 'Select the recipient again.');

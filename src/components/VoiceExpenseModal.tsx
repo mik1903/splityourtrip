@@ -24,7 +24,7 @@ import { moveIncompleteMessage } from '../services/expenseMove';
 import { useAuthStore } from '../features/auth/useAuthStore';
 import { useContactsStore, normalizePhone } from '../features/contacts/useContactsStore';
 import { useNotificationStore } from '../features/notifications/useNotificationStore';
-import { useUpiPaymentStore } from '../features/settlements/useUpiPaymentStore';
+import { checkUpiCurrency, useUpiPaymentStore } from '../features/settlements/useUpiPaymentStore';
 import { TripMember, PaymentMode } from '../types/database';
 import { AppStorage } from '../lib/storage';
 import * as FileSystem from 'expo-file-system';
@@ -1744,18 +1744,20 @@ export default function VoiceExpenseModal({
     };
 
     setPendingAction(settleAction);
+    const settleAmount = formatCurrencyAmount(balanceItem.amountPaise, targetTrip?.currency);
     const settleMsg: CopilotMessage = {
       id: generateUUID(),
       role: 'assistant',
-      content: `Settle ₹${balanceItem.amountRupees} with ${balanceItem.memberName}. Choose your payment method below:`,
+      content: `Settle ${settleAmount} with ${balanceItem.memberName}. Choose your payment method below:`,
       action: settleAction,
       timestamp: new Date().toISOString(),
     };
     setMessages(prev => [...prev, settleMsg]);
-    speakAssistantReply(`Settle ₹${balanceItem.amountRupees} with ${balanceItem.memberName}.`);
+    speakAssistantReply(`Settle ${settleAmount} with ${balanceItem.memberName}.`);
   };
 
   const handleCardUpiPay = async (settlePayload: NonNullable<CopilotAction['settle']>) => {
+    if (!checkUpiCurrency(settlePayload.tripId)) return;
     try {
       const toMember = contactsSummary.find(
         c => c.id === settlePayload.toMemberId || c.name.toLowerCase() === (settlePayload.toMemberName || '').toLowerCase()
@@ -3533,6 +3535,7 @@ export default function VoiceExpenseModal({
                         const fromName = fromMember?.display_name || 'You';
                         const toName = toMember?.display_name || s.toMemberName || 'Member';
                         const isPending = item.action.status === 'pending_confirmation';
+                        const settleAmount = formatCurrencyAmount(s.amountPaise, trips.find(t => t.id === s.tripId)?.currency);
 
                         return (
                           <View
@@ -3559,7 +3562,7 @@ export default function VoiceExpenseModal({
                                 adjustsFontSizeToFit={true}
                                 minimumFontScale={0.72}
                               >
-                                ₹{s.amountRupees}
+                                {settleAmount}
                               </Text>
                             </View>
 
@@ -3578,7 +3581,7 @@ export default function VoiceExpenseModal({
                               </View>
 
                               <View style={styles.settleArrowCol}>
-                                <Text style={styles.settleArrowAmt}>₹{s.amountRupees}</Text>
+                                <Text style={styles.settleArrowAmt}>{settleAmount}</Text>
                                 <Ionicons name="arrow-forward" size={18} color="#10B981" />
                               </View>
 
@@ -3668,7 +3671,7 @@ export default function VoiceExpenseModal({
                               >
                                 <Ionicons name="flash" size={15} color="#FFFFFF" />
                                 <Text style={styles.settleBtnText}>
-                                  Pay ₹{s.amountRupees} via UPI App
+                                  Pay {settleAmount} via UPI App
                                 </Text>
                               </TouchableOpacity>
 
@@ -3700,7 +3703,7 @@ export default function VoiceExpenseModal({
                                           {
                                             id: generateUUID(),
                                             role: 'assistant',
-                                            content: `Confirmed! ₹${s.amountRupees} settlement with ${toName} recorded.`,
+                                            content: `Confirmed! ${settleAmount} settlement with ${toName} recorded.`,
                                             timestamp: new Date().toISOString(),
                                           },
                                         ]);

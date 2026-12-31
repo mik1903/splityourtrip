@@ -1,7 +1,7 @@
-import type { TripMember, TripMessage } from '../types/database';
+import type { Expense, TripMember, TripMessage } from '../types/database';
 import { confirmedViewer } from './tripIdentity';
 import { inputPaise } from './split';
-import { messageData } from './settlementLink';
+import { linkedSettlement, messageData } from './settlementLink';
 
 export function paymentAmount(text: string): number | undefined {
   const amount = inputPaise(text);
@@ -35,6 +35,53 @@ export function paymentClaimFields(
     payerId: payer.profile_id || payer.user_id || payer.id, payerMemberId: payer.id,
     receiverId: receiver.profile_id || receiver.user_id || receiver.id, receiverMemberId: receiver.id,
   };
+}
+
+// Only a payment between the people named on the request can count towards it.
+export function paidRequestId(
+  request: TripMessage | undefined, payer: TripMember, receiver: TripMember
+): string | undefined {
+  if (!request || request.trip_id !== payer.trip_id || request.trip_id !== receiver.trip_id) return;
+  const data = messageData(request);
+  if (data.type !== 'payment_request') return;
+  return identifies(receiver, request.sender_id) && identifies(payer, data.targetId) ? request.id : undefined;
+}
+
+// Matches request_inbox: accepted payments count while their ledger entry is active.
+export function requestPaymentProgress(
+  request: TripMessage, payments: TripMessage[], members: TripMember[], expenses: readonly Expense[]
+) {
+  const roster = members.filter(m => m.trip_id === request.trip_id);
+  const counted = new Set<string>();
+  let paid = 0;
+  let pending = 0;
+  for (const card of payments) {
+    const data = messageData(card);
+    if (data.requestId !== request.id || card.trip_id !== request.trip_id) continue;
+    const payer = roster.find(m => identifies(m, card.sender_id));
+    const receiver = roster.find(m => identifies(m, request.sender_id));
+    if (!payer || !receiver || paidRequestId(request, payer, receiver) !== request.id) continue;
+    // Wait for a decision before offering to pay the same part again.
+    if (data.status === 'pending') {
+      const claim = pendingClaimForReceiver(card, request.trip_id, roster, request.sender_id);
+      if (claim && !counted.has(card.id)) {
+        pending += claim.amountPaise;
+        counted.add(card.id);
+      }
+      continue;
+    }
+    if (data.status !== 'accepted') continue;
+    const row = linkedSettlement(card, request.trip_id, expenses);
+    if (!row || counted.has(row.id) || !identifies(payer, row.paid_by) || row.is_paused || row.is_disputed ||
+        row.status === 'paused' || row.status === 'disputed') continue;
+    counted.add(row.id);
+    for (const share of row.splits ?? []) {
+      if (identifies(receiver, share.member_id) && share.amount > 0) paid += share.amount;
+    }
+  }
+  const data = messageData(request);
+  const amount = Number(data.amountPaise ?? data.amount_paise) || 0;
+  return { paid, pending, remaining: Math.max(0, amount - paid - pending) };
 }
 
 export function pendingClaimForReceiver(

@@ -240,6 +240,26 @@ test('supports clear_vote, close/reopen, edit_poll option remapping, delete_poll
   const afterDelete = applyOptimisticPollVote(edited, 'm1', 'delete_poll', { poll: 'ch-1' });
   expect(afterDelete).toHaveLength(1);
   expect(afterDelete[0].id).toBe('att-1');
+
+  // Edit with reset votes (answer: true) clears all existing votes
+  const resetChoice = applyOptimisticPollVote(edited, 'm1', 'edit_poll', {
+    poll: 'ch-1',
+    title: 'Fresh dinner poll?',
+    labels: ['Momos', 'Sushi'],
+    multi: true,
+    selected: [0, 1],
+    answer: true,
+  });
+  expect(resetChoice[0].question).toBe('Fresh dinner poll?');
+  expect(resetChoice[0].votes).toEqual({});
+
+  const resetAtt = applyOptimisticPollVote(afterDelete, 'm1', 'edit_poll', {
+    poll: 'att-1',
+    title: 'Manali next weekend?',
+    answer: true,
+  });
+  expect(resetAtt[0].question).toBe('Manali next weekend?');
+  expect(resetAtt[0].votes).toEqual({});
 });
 
 test('planToChatPolls preserves closed state on both attendance and choice polls', () => {

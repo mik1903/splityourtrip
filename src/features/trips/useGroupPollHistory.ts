@@ -1,14 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AppState } from 'react-native';
+import { Alert, AppState } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { supabase } from '../../lib/supabase';
 import { AppStorage } from '../../lib/storage';
 import { useAuthStore } from '../auth/useAuthStore';
 import { useTripStore } from './useTripStore';
-import { getTripRouteMeta, saveTripRouteMeta } from '../../services/tripRouteService';
+import {
+  removePollLocationMeta,
+  savePollLocationMeta,
+  saveTripRouteMeta,
+  type SavedLocationMeta,
+  type TripRouteMeta,
+} from '../../services/tripRouteService';
 import type { ChatPoll, GroupPollHistoryPayload } from './groupPollUtils';
 import {
   applyOptimisticPollVote,
+  extractPollLocation,
   isLedgerTypeRejectionError,
   isMissingRpcError,
   planToChatPolls,
@@ -120,8 +127,13 @@ export function useGroupPollHistory(
     if (version !== generation.current || !current()) return;
 
     if (!error && data?.me && data.group === group && Array.isArray(data.items)) {
+      const normalized = (data.items as any[]).map(raw => ({
+        ...raw,
+        closed: Boolean(raw.closed),
+        location: extractPollLocation(raw),
+      })) as ChatPoll[];
       setFailed(false);
-      commitHistory({ group, me: data.me, items: data.items, viewer });
+      commitHistory({ group, me: data.me, items: normalized, viewer });
       return;
     }
 
@@ -227,10 +239,22 @@ export function useGroupPollHistory(
   );
 
   const submit = useCallback(
-    async (action: string, params: Record<string, unknown>) => {
+    async (
+      action: string,
+      params: Record<string, unknown>,
+      route?: TripRouteMeta,
+      pollLocationUpdate?: SavedLocationMeta | null
+    ) => {
       if (!current() || !group || !viewer) throw Error('Account changed');
       const snapshot = historyRef.current;
-      if (snapshot && snapshot.group === group && snapshot.viewer === viewer) {
+      // Do not optimistically remove a poll during delete_poll before the server confirms it,
+      // otherwise an error causes the card to unmount and lose its error alert.
+      if (
+        action !== 'delete_poll' &&
+        snapshot &&
+        snapshot.group === group &&
+        snapshot.viewer === viewer
+      ) {
         commitHistory({
           ...snapshot,
           items: applyOptimisticPollVote(snapshot.items, snapshot.me, action, params),
@@ -245,28 +269,77 @@ export function useGroupPollHistory(
 
       if (!current()) return;
       if (error || !data) {
-        if (snapshot && snapshot.group === group && snapshot.viewer === viewer) {
+        if (
+          action !== 'delete_poll' &&
+          snapshot &&
+          snapshot.group === group &&
+          snapshot.viewer === viewer
+        ) {
           commitHistory(snapshot);
         }
         throw new Error(error?.message || 'Could not update poll');
       }
 
-      if (action === 'create' && data.trip) {
-        if (typeof params.poll === 'string' && params.poll) {
-          const pendingMeta = await getTripRouteMeta(`pending_poll_${params.poll}`);
-          if (pendingMeta) {
-            await saveTripRouteMeta(data.trip, pendingMeta);
-            await useTripStore.getState().updateTrip(data.trip, {
-              destination_location: pendingMeta.destination_location ?? null,
-              destination_latitude: pendingMeta.destination_latitude ?? null,
-              destination_longitude: pendingMeta.destination_longitude ?? null,
-              route_stops: pendingMeta.route_stops ?? [],
-            });
+      if (action === 'delete_poll' && typeof params.poll === 'string') {
+        await removePollLocationMeta(params.poll);
+        if (snapshot && snapshot.group === group && snapshot.viewer === viewer) {
+          commitHistory({
+            ...snapshot,
+            items: applyOptimisticPollVote(snapshot.items, snapshot.me, action, params),
+          });
+        }
+        applyPlanResponse(data);
+        broadcastPollUpdate();
+        void refresh();
+        return;
+      }
+
+      if (action === 'edit_poll' && typeof params.poll === 'string' && pollLocationUpdate !== undefined) {
+        if (pollLocationUpdate) {
+          await savePollLocationMeta(params.poll, pollLocationUpdate);
+          const locRes = await supabase.rpc('set_poll_location', {
+            g: group,
+            poll: params.poll,
+            loc_name: pollLocationUpdate.name,
+            loc_lat: pollLocationUpdate.latitude,
+            loc_lng: pollLocationUpdate.longitude,
+          });
+          if (locRes.error && !isMissingRpcError(locRes.error, 'set_poll_location')) {
+            // Local storage still preserves the location cleanly if offline/unmigrated
+          }
+        } else {
+          await removePollLocationMeta(params.poll);
+          const locRes = await supabase.rpc('set_poll_location', {
+            g: group,
+            poll: params.poll,
+            loc_name: null,
+            loc_lat: null,
+            loc_lng: null,
+          });
+          if (locRes.error && !isMissingRpcError(locRes.error, 'set_poll_location')) {
+            // Local storage removal still applies
           }
         }
+      }
+
+      if (action === 'create' && data.trip) {
         broadcastPollUpdate();
         void refresh();
         await useTripStore.getState().fetchTrips(viewer, true);
+        // Only apply this submission's destination. A failed attempt must not
+        // revive a removed location or patch a placeholder trip.
+        if (current() && route) {
+          const {route_stops, ...destination} = route;
+          // updateTrip reads the actual recently-created row when it is not cached.
+          const updated = await useTripStore.getState().updateTrip(data.trip, destination);
+          if (current() && !updated) {
+            await saveTripRouteMeta(data.trip, route);
+            if (current()) Alert.alert('Trip created', 'Destination saved on this device. Check the route after reconnecting.');
+          } else if (current() && route_stops?.[0]) {
+            await useTripStore.getState().changeRoute(data.trip, {append:route_stops[0]})
+              .catch(() => { if (current()) Alert.alert('Trip created', 'Could not save the route stop. Check the route before adding it again.'); });
+          }
+        }
         if (current()) router.push(`/trip/${data.trip}`);
         return;
       }

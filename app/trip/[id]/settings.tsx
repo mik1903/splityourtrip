@@ -24,6 +24,7 @@ import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import { useTripStore, TripMember, findMyMember } from '../../../src/features/trips/useTripStore';
 import { useAuthStore } from '../../../src/features/auth/useAuthStore';
+import { showAlert } from '../../../src/lib/showAlert';
 import { useTheme } from '../../../src/theme/useThemeStore';
 import { useContactsStore } from '../../../src/features/contacts/useContactsStore';
 import { SUPPORTED_CURRENCIES, getCurrencyInfo } from '../../../src/services/currency';
@@ -83,7 +84,7 @@ export default function TripSettingsScreen() {
   const [startDate, setStartDate] = useState(trip?.start_date || '');
   const [endDate, setEndDate] = useState(trip?.end_date || '');
   const [budgetPerPerson, setBudgetPerPerson] = useState(
-    trip?.budget_per_person_paise ? String(Math.round(trip.budget_per_person_paise / 100)) : ''
+    trip?.budget_per_person_paise ? String(trip.budget_per_person_paise / 100) : ''
   );
   const [inviteCode, setInviteCode] = useState<string | null>(trip?.invite_code || null);
 
@@ -130,7 +131,7 @@ export default function TripSettingsScreen() {
       if (trip.start_date !== undefined) setStartDate(trip.start_date || '');
       if (trip.end_date !== undefined) setEndDate(trip.end_date || '');
       if (trip.budget_per_person_paise !== undefined) {
-        setBudgetPerPerson(trip.budget_per_person_paise ? String(Math.round(trip.budget_per_person_paise / 100)) : '');
+        setBudgetPerPerson(trip.budget_per_person_paise ? String(trip.budget_per_person_paise / 100) : '');
       }
       if (trip.invite_code) setInviteCode(trip.invite_code);
     }
@@ -345,7 +346,7 @@ export default function TripSettingsScreen() {
     if (!id || !isAdmin) return;
 
     if (status === 'settled') {
-      Alert.alert(
+      showAlert(
         'Reopen Trip',
         `Would you like to reopen "${tripName}"? This will set its status to Active in the database.`,
         [
@@ -357,9 +358,9 @@ export default function TripSettingsScreen() {
               setStatus('active');
               try {
                 await updateTrip(id, { status: 'active' });
-                Alert.alert('Trip Reopened', `"${tripName}" is now active in the database.`);
+                showAlert('Trip Reopened', `"${tripName}" is now active in the database.`);
               } catch (e: any) {
-                Alert.alert('Error', e?.message || 'Could not reopen trip.');
+                showAlert('Error', e?.message || 'Could not reopen trip.');
               } finally {
                 setIsSaving(false);
               }
@@ -370,7 +371,7 @@ export default function TripSettingsScreen() {
       return;
     }
 
-    Alert.alert(
+    showAlert(
       'Complete Trip',
       trip?.trip_type === 'trip'
         ? 'Closing sends outstanding payment requests to each eligible pair in private chat. Guests and blocked pairs are skipped. Personal balances stay unchanged.'
@@ -384,7 +385,7 @@ export default function TripSettingsScreen() {
             try {
               await updateTrip(id, { status: 'settled' });
               setStatus('settled');
-              Alert.alert(
+              showAlert(
                 'Trip Completed',
                 `"${tripName}" has been marked as completed. View your route & expense analysis on the map!`,
                 [
@@ -396,7 +397,7 @@ export default function TripSettingsScreen() {
                 ]
               );
             } catch (e: any) {
-              Alert.alert('Error', e?.message || 'Could not complete trip.');
+              showAlert('Error', e?.message || 'Could not complete trip.');
             } finally {
               setIsSaving(false);
             }

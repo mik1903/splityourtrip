@@ -25,6 +25,7 @@ import { useAuthStore } from '../src/features/auth/useAuthStore';
 import { useTripStore, normalizePhone } from '../src/features/trips/useTripStore';
 import { useContactsStore } from '../src/features/contacts/useContactsStore';
 import { formatCurrencyAmount } from '../src/services/currency';
+import { spendingTotal } from '../src/services/spending';
 import {
   AnalyzedExpenseItem,
   CATEGORY_ICONS,
@@ -189,7 +190,7 @@ export default function AllExpensesScreen() {
   }, [filteredAndSortedExpenses, visibleCount]);
 
   const totalPaise = useMemo(() => {
-    return filteredAndSortedExpenses.reduce((sum, e) => sum + e.amount, 0);
+    return spendingTotal(filteredAndSortedExpenses);
   }, [filteredAndSortedExpenses]);
 
   const handleEndReached = () => {

@@ -6,6 +6,7 @@ import { useTripStore, Trip, TripMember, Expense } from '../features/trips/useTr
 import { TripMessage } from '../types/database';
 import { useAuthStore } from '../features/auth/useAuthStore';
 import { formatCurrencyAmount } from './currency';
+import { spendingTotal } from './spending';
 
 export interface GoogleDriveConfig {
   email: string | null;
@@ -194,7 +195,7 @@ export function generateReadableTripSummary(tripData: BackupTripData): string {
   const { trip, members, expenses, messages } = tripData;
   const currency = trip.currency || 'INR';
 
-  const totalPaise = expenses.reduce((sum, e) => sum + (e.amount || 0), 0);
+  const totalPaise = spendingTotal(expenses);
   const totalFormatted = formatCurrencyAmount(totalPaise, currency);
 
   const memberRows = members

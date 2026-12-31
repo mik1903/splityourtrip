@@ -33,6 +33,7 @@ import { useExpenseSnapshot } from '../../src/services/useExpenseSnapshot';
 import { analyzeSnapshot, AnalyzedExpenseItem } from '../../src/services/expenseAggregator';
 import { expenseTripOptions, expensePeople, selectedExpensePerson, expensePersonAmounts } from '../../src/services/expenseFilters';
 import { formatCurrencyAmount } from '../../src/services/currency';
+import { isSpending, spendingTotal } from '../../src/services/spending';
 import AnalyserSkeleton from '../../src/components/AnalyserSkeleton';
 import { DraggableBottomSheet } from '../../src/components/DraggableBottomSheet';
 import SpendingLineChart from '../../src/components/SpendingLineChart';
@@ -204,6 +205,11 @@ export default function AnalyserScreen() {
     [allRawExpenseItems, availablePeople, historyFilters]
   );
 
+  const spendingExpenses = useMemo(
+    () => filteredAndSortedExpenses.filter(isSpending),
+    [filteredAndSortedExpenses]
+  );
+
   // General spending analytics across the currently filtered dataset
   const analytics = useMemo(() => {
     let totalPaise = 0;
@@ -232,7 +238,7 @@ export default function AnalyserScreen() {
     const targetPerson = selectedExpensePerson(availablePeople, selectedPersonFilter);
     const isCustomPerson = Boolean(targetPerson && !targetPerson.isCurrentUser);
 
-    for (const exp of filteredAndSortedExpenses) {
+    for (const exp of spendingExpenses) {
       totalPaise += exp.amount;
       totalExpenseCount += 1;
 
@@ -270,7 +276,7 @@ export default function AnalyserScreen() {
       }))
       .sort((a, b) => b.amount - a.amount);
 
-    const unresolved = filteredAndSortedExpenses.filter(exp =>
+    const unresolved = spendingExpenses.filter(exp =>
       exp.allocationIssue || (!isCustomPerson && exp.mySharePaise === null)
     ).length;
     const paidLabel =
@@ -290,7 +296,7 @@ export default function AnalyserScreen() {
       sortedCategories,
       paymentModeTotals,
     };
-  }, [filteredAndSortedExpenses, selectedPersonFilter, availablePeople]);
+  }, [spendingExpenses, selectedPersonFilter, availablePeople]);
 
   // Autocomplete Suggestions for Friends and Trips when searching (triggers after 3 letters)
   const searchSuggestions = useMemo(() => {
@@ -357,8 +363,11 @@ export default function AnalyserScreen() {
         groupsMap.set(dateKey, group);
       }
 
-      group.totalPaise += exp.amount;
-      group.count += 1;
+      // Repayments stay listed under their day without adding to its spending.
+      if (isSpending(exp)) {
+        group.totalPaise += exp.amount;
+        group.count += 1;
+      }
       group.expenses.push(exp);
     }
 
@@ -366,19 +375,20 @@ export default function AnalyserScreen() {
       b.dateKey.localeCompare(a.dateKey)
     );
 
-    const activeDaysCount = sortedGroups.length;
-    const totalFilteredPaise = filteredAndSortedExpenses.reduce((sum, e) => sum + e.amount, 0);
+    const spendingDays = sortedGroups.filter(g => g.count > 0);
+    const activeDaysCount = spendingDays.length;
+    const totalFilteredPaise = spendingTotal(filteredAndSortedExpenses);
     const dailyAveragePaise =
       activeDaysCount > 0 ? Math.round(totalFilteredPaise / activeDaysCount) : 0;
 
     let peakDay: DailySpendGroup | null = null;
-    for (const g of sortedGroups) {
+    for (const g of spendingDays) {
       if (!peakDay || g.totalPaise > peakDay.totalPaise) {
         peakDay = g;
       }
     }
 
-    const recentBarDays = [...sortedGroups].slice(0, 7).reverse();
+    const recentBarDays = [...spendingDays].slice(0, 7).reverse();
     const maxBarSpend = Math.max(...recentBarDays.map(d => d.totalPaise), 1);
 
     return {
@@ -1355,7 +1365,7 @@ export default function AnalyserScreen() {
 
           {/* Interactive Spending Line Chart (Week / Month / Year) */}
           <SpendingLineChart
-            expenses={filteredAndSortedExpenses}
+            expenses={spendingExpenses}
             userCurrency={userCurrency}
             colors={colors}
             isDark={isDark}
@@ -2007,8 +2017,8 @@ export default function AnalyserScreen() {
         ) : (
           <>
             {latestFiveGroupTrips.map(trip => {
-              const tripExps = allTripsData[trip.id]?.expenses || [];
-              const tripTotal = tripExps.reduce((acc, curr) => acc + (Number(curr.amount) || 0), 0);
+              const tripExps = (allTripsData[trip.id]?.expenses || []).filter(isSpending);
+              const tripTotal = spendingTotal(tripExps);
               const isOpeningThisTrip = openingTripId === trip.id;
               return (
                 <TouchableOpacity
@@ -2379,7 +2389,7 @@ export default function AnalyserScreen() {
               ) : (
                 modalMatchedTrips.map(t => {
                   const isSelected = selectedTripFilter === t.id;
-                  const tripExps = allTripsData[t.id]?.expenses || [];
+                  const tripExps = (allTripsData[t.id]?.expenses || []).filter(isSpending);
                   return (
                     <TouchableOpacity
                       key={t.id}
@@ -2800,8 +2810,8 @@ export default function AnalyserScreen() {
                   ) : null
                 }
                 renderItem={({ item: trip }) => {
-                  const tripExps = allTripsData[trip.id]?.expenses || [];
-                  const tripTotal = tripExps.reduce((acc, curr) => acc + (Number(curr.amount) || 0), 0);
+                  const tripExps = (allTripsData[trip.id]?.expenses || []).filter(isSpending);
+                  const tripTotal = spendingTotal(tripExps);
                   const isOpeningThisTrip = openingTripId === trip.id;
                   return (
                     <TouchableOpacity

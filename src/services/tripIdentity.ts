@@ -1,4 +1,4 @@
-import type { TripMember } from '../types/database';
+import type { Trip, TripMember } from '../types/database';
 
 // Universal helper to reliably find the active user's TripMember row without assuming admin
 export function findMyMember(
@@ -55,6 +55,12 @@ export function confirmedViewer(members: TripMember[], userId: string) {
       (viewer.profile_id && viewer.profile_id !== userId) ||
       (viewer.user_id && viewer.user_id !== userId)) return;
   return viewer;
+}
+
+// Matches the server rule: only the creator or an admin can change a trip's route.
+// While the viewer's role is unknown, leave editing on and let the server decide.
+export function canEditRoute(trip: Pick<Trip, 'created_by'>, viewer?: TripMember, userId?: string) {
+  return !viewer || viewer.role === 'admin' || (!!userId && trip.created_by === userId);
 }
 
 // Explicit kinds always win, even for a two-person group named "Split with …".

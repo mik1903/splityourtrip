@@ -34,6 +34,7 @@ function isRelevantMessagePayload(raw: unknown): boolean {
   return (
     raw.includes('payment_request') ||
     raw.includes('payment_claim') ||
+    raw.includes('payment_settlement') ||
     raw.includes('Trip settlement')
   );
 }

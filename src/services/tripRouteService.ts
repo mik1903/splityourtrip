@@ -94,6 +94,13 @@ export async function getPollLocationMeta(pollKey: string): Promise<SavedLocatio
   }
 }
 
+export async function removePollLocationMeta(pollKey: string): Promise<void> {
+  if (!pollKey) return;
+  try {
+    await AppStorage.removeItem(`${POLL_LOCATION_KEY_PREFIX}${pollKey}`);
+  } catch {}
+}
+
 export function normalizeRouteStops(stops: TripRouteStop[]): TripRouteStop[] {
   return stops
     .filter(

@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Alert, Keyboard, Pressable, Share, Text, TextInput, View } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { Keyboard, Pressable, Share, Text, TextInput, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../theme/useThemeStore';
 import { useResponsive } from '../theme/responsive';
@@ -10,13 +10,14 @@ import LocationMapView from './LocationMapView';
 import LocationPickerModal from './LocationPickerModal';
 import {
   getPollLocationMeta,
-  saveTripRouteMeta,
+  type TripRouteMeta,
   type SavedLocationMeta,
 } from '../services/tripRouteService';
 
 export type { ChatPoll };
 
-type SheetMode = 'menu' | 'details' | 'create' | 'edit';
+type SheetMode = 'menu' | 'details' | 'create' | 'edit' | 'confirm_delete';
+type PickerMode = 'edit' | 'create' | 'viewer' | null;
 type EditOption = { label: string; sourceIndex: number };
 
 type Props = {
@@ -24,13 +25,27 @@ type Props = {
   me: string;
   members: TripMember[];
   active: boolean;
+  isAdmin?: boolean;
   time: string;
-  submit: (action: string, params: Record<string, unknown>) => Promise<void>;
+  submit: (
+    action: string,
+    params: Record<string, unknown>,
+    route?: TripRouteMeta,
+    pollLocationUpdate?: SavedLocationMeta | null
+  ) => Promise<void>;
 };
 
 const MANAGE_ACTIONS = new Set(['edit_poll', 'close_poll', 'reopen_poll', 'delete_poll']);
 
-export default function GroupPollMessage({ poll, me, members, active, time, submit }: Props) {
+export default function GroupPollMessage({
+  poll,
+  me,
+  members,
+  active,
+  isAdmin: isAdminProp,
+  time,
+  submit,
+}: Props) {
   const { colors: c } = useTheme();
   const { scaleFont, isSmall } = useResponsive();
   const [sheet, setSheet] = useState<SheetMode>();
@@ -38,32 +53,40 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
   const [editQuestion, setEditQuestion] = useState('');
   const [editOptions, setEditOptions] = useState<EditOption[]>([]);
   const [editMultiple, setEditMultiple] = useState(false);
+  const [editResetVotes, setEditResetVotes] = useState(false);
+  const [editLocation, setEditLocation] = useState<SavedLocationMeta | null>(null);
+  const [editLocationDirty, setEditLocationDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [pollLocation, setPollLocation] = useState<SavedLocationMeta | null>(null);
+  const [pollLocation, setPollLocation] = useState<SavedLocationMeta | null>(
+    poll.location || null
+  );
   const [tripLocation, setTripLocation] = useState<SavedLocationMeta | null>(null);
-  const [showMapViewer, setShowMapViewer] = useState(false);
-  const [showTripLocPicker, setShowTripLocPicker] = useState(false);
+  const [pickerMode, setPickerMode] = useState<PickerMode>(null);
+  const suspendedSheetRef = useRef<SheetMode | undefined>(undefined);
+  const modalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (modalTimerRef.current) {
+        clearTimeout(modalTimerRef.current);
+        modalTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let mounted = true;
-    (async () => {
-      const byId = await getPollLocationMeta(poll.id);
-      if (mounted && byId) {
-        setPollLocation(byId);
-        return;
-      }
-      if (poll.question) {
-        const byQuestion = await getPollLocationMeta(
-          `${members[0]?.trip_id || ''}:q:${poll.question.trim().toLowerCase()}`
-        );
-        if (mounted && byQuestion) setPollLocation(byQuestion);
-      }
-    })();
+    setPollLocation(poll.location || null);
+    void getPollLocationMeta(poll.id).then(location => {
+      if (!mounted) return;
+      if (location) setPollLocation(location);
+      else if (poll.location) setPollLocation(poll.location);
+    });
     return () => {
       mounted = false;
     };
-  }, [poll.id, poll.question, members]);
+  }, [poll.id, poll.location]);
 
   const own = me ? poll.votes[me] || [] : [];
   const voters = Object.keys(poll.votes).filter(
@@ -78,11 +101,11 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
   const yes = answers[0] || [];
   const mine = Boolean(me && poll.author === me);
   const myRecord = me ? members.find(m => m.id === me) : undefined;
-  const isAdmin = myRecord?.role === 'admin';
+  const hasAdminRole = Boolean(isAdminProp || myRecord?.role === 'admin');
   const isClosed = Boolean(poll.closed);
 
   const canVote = active && !poll.converted && !isClosed && Boolean(me);
-  const canManage = Boolean(me && active && (mine || isAdmin));
+  const canManage = Boolean(me && active && (mine || hasAdminRole));
   const canEdit = canManage && !poll.converted;
   const canToggleClose = canManage && !poll.converted;
   const canDelete = canManage;
@@ -102,10 +125,10 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
   function getErrorMessage(action: string, err: unknown): string {
     const raw = err instanceof Error ? err.message : '';
     if (/invalid action/i.test(raw)) {
-      return 'Poll actions require the latest database migration to be applied in Supabase.';
+      return 'Server update needed: run the latest poll migration SQL in Supabase SQL Editor.';
     }
     if (action === 'create') {
-      return 'Could not create trip. Check the latest attendance and try again.';
+      return raw || 'Could not create trip. Check the latest attendance and try again.';
     }
     if (action === 'edit_poll') return raw || 'Could not update poll. Please try again.';
     if (action === 'delete_poll') return raw || 'Could not delete poll. Please try again.';
@@ -113,10 +136,15 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
       return raw || 'Could not change poll status. Please try again.';
     }
     if (action === 'clear_vote') return raw || 'Could not clear your vote. Please try again.';
-    return 'Vote could not be saved. Please try again.';
+    return raw || 'Vote could not be saved. Please try again.';
   }
 
-  async function run(action: string, params: Record<string, unknown>) {
+  async function run(
+    action: string,
+    params: Record<string, unknown>,
+    route?: TripRouteMeta,
+    pollLocationUpdate?: SavedLocationMeta | null
+  ) {
     if (busy || !active || !me) return;
     if (MANAGE_ACTIONS.has(action)) {
       if (!canManage) return;
@@ -128,7 +156,10 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
     setBusy(true);
     setError('');
     try {
-      await submit(action, { poll: poll.id, ...params });
+      await submit(action, { poll: poll.id, ...params }, route, pollLocationUpdate);
+      if (action === 'edit_poll' && pollLocationUpdate !== undefined) {
+        setPollLocation(pollLocationUpdate);
+      }
       if (
         action === 'create' ||
         action === 'edit_poll' ||
@@ -165,13 +196,16 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
     setEditQuestion(poll.question);
     setEditOptions(poll.options.map((label, sourceIndex) => ({ label, sourceIndex })));
     setEditMultiple(poll.multiple);
+    setEditResetVotes(false);
+    setEditLocation(pollLocation);
+    setEditLocationDirty(false);
     setError('');
     setSheet('edit');
   }
 
   function openCreateSheet() {
     if (!yes.includes(me)) {
-      Alert.alert('Vote Yes first', 'Only someone attending can create this trip.');
+      setError('Vote Yes first — only someone attending can create this trip.');
       return;
     }
     setTripLocation(pollLocation);
@@ -179,16 +213,39 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
     setSheet('create');
   }
 
-  function confirmDelete() {
+  function openMapPickerFromSheet(mode: 'edit' | 'create') {
+    Keyboard.dismiss();
+    suspendedSheetRef.current = sheet;
     setSheet(undefined);
-    Alert.alert('Delete Poll', 'Are you sure you want to delete this poll for everyone?', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Delete',
-        style: 'destructive',
-        onPress: () => void run('delete_poll', {}),
-      },
-    ]);
+    if (modalTimerRef.current) clearTimeout(modalTimerRef.current);
+    modalTimerRef.current = setTimeout(() => {
+      modalTimerRef.current = null;
+      setPickerMode(mode);
+    }, 150);
+  }
+
+  function closeMapPicker() {
+    const returnTo = suspendedSheetRef.current;
+    suspendedSheetRef.current = undefined;
+    setPickerMode(null);
+    if (returnTo) {
+      if (modalTimerRef.current) clearTimeout(modalTimerRef.current);
+      modalTimerRef.current = setTimeout(() => {
+        modalTimerRef.current = null;
+        setSheet(returnTo);
+      }, 150);
+    }
+  }
+
+  function moveEditOption(index: number, delta: -1 | 1) {
+    const target = index + delta;
+    if (target < 0 || target >= editOptions.length) return;
+    setEditOptions(old => {
+      const next = [...old];
+      const [moved] = next.splice(index, 1);
+      next.splice(target, 0, moved);
+      return next;
+    });
   }
 
   async function handleSharePoll() {
@@ -200,33 +257,49 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
     }
   }
 
-  const action = (label: string, press: () => void, primary = false, disabled = false) => (
-    <Pressable
-      accessibilityRole="button"
-      disabled={disabled}
-      accessibilityState={{ disabled }}
-      onPress={press}
-      style={{
-        flexGrow: 1,
-        alignItems: 'center',
-        justifyContent: 'center',
-        minHeight: 44,
-        paddingHorizontal: 10,
-        borderRadius: 12,
-        backgroundColor: primary ? c.primary : c.cardSecondary,
-        opacity: disabled ? 0.55 : 1,
-      }}
-    >
-      <Text
-        numberOfLines={1}
-        adjustsFontSizeToFit
-        minimumFontScale={0.72}
-        style={{ color: primary ? c.card : c.text, fontWeight: '600', fontSize: scaleFont(14) }}
+  const action = (
+    label: string,
+    press: () => void,
+    variant: 'secondary' | 'primary' | 'danger' = 'secondary',
+    disabled = false,
+    inRow = false
+  ) => {
+    const bg =
+      variant === 'primary'
+        ? c.primary
+        : variant === 'danger'
+        ? c.danger
+        : c.cardSecondary;
+    const fg = variant === 'secondary' ? c.text : '#FFFFFF';
+    return (
+      <Pressable
+        accessibilityRole="button"
+        disabled={disabled}
+        accessibilityState={{ disabled }}
+        onPress={press}
+        style={{
+          ...(inRow ? { flex: 1, minWidth: 110 } : { width: '100%' }),
+          alignItems: 'center',
+          justifyContent: 'center',
+          minHeight: 44,
+          paddingHorizontal: 14,
+          paddingVertical: 10,
+          borderRadius: 12,
+          backgroundColor: bg,
+          opacity: disabled ? 0.55 : 1,
+        }}
       >
-        {label}
-      </Text>
-    </Pressable>
-  );
+        <Text
+          numberOfLines={1}
+          adjustsFontSizeToFit
+          minimumFontScale={0.72}
+          style={{ color: fg, fontWeight: '600', fontSize: scaleFont(14) }}
+        >
+          {label}
+        </Text>
+      </Pressable>
+    );
+  };
 
   const menuItem = (
     icon: keyof typeof Ionicons.glyphMap,
@@ -268,6 +341,26 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
     </Pressable>
   );
 
+  const errorBanner = error ? (
+    <View
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        padding: 10,
+        borderRadius: 10,
+        backgroundColor: c.inputBackground,
+        borderWidth: 1,
+        borderColor: c.danger,
+      }}
+    >
+      <Ionicons name="alert-circle-outline" size={18} color={c.danger} />
+      <Text style={{ flex: 1, color: c.danger, fontSize: scaleFont(13), fontWeight: '500' }}>
+        {error}
+      </Text>
+    </View>
+  ) : null;
+
   const dismiss = () => {
     if (!busy) {
       Keyboard.dismiss();
@@ -276,15 +369,24 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
     }
   };
 
-  const trimmedEditOptions = editOptions.map(o => ({
-    label: o.label.trim(),
-    sourceIndex: o.sourceIndex,
-  })).filter(o => o.label.length > 0);
+  const trimmedEditOptions = editOptions
+    .map(o => ({
+      label: o.label.trim(),
+      sourceIndex: o.sourceIndex,
+    }))
+    .filter(o => o.label.length > 0);
   const editDuplicate =
     new Set(trimmedEditOptions.map(o => o.label.toLowerCase())).size !== trimmedEditOptions.length;
-  const editInvalid =
-    !editQuestion.trim() ||
-    (!poll.attendance && (trimmedEditOptions.length < 2 || editDuplicate));
+
+  let editValidationError = '';
+  if (!editQuestion.trim()) {
+    editValidationError = 'Enter a poll question.';
+  } else if (!poll.attendance && trimmedEditOptions.length < 2) {
+    editValidationError = 'Enter at least 2 poll options.';
+  } else if (!poll.attendance && editDuplicate) {
+    editValidationError = 'Each option needs a different name.';
+  }
+  const editInvalid = Boolean(editValidationError);
 
   const authorPrefix = poll.author ? `${names(poll.author)} · ` : '';
   const pollLabel = poll.attendance ? 'Trip poll' : 'Poll';
@@ -345,7 +447,7 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
       {pollLocation && (
         <Pressable
           accessibilityRole="button"
-          onPress={() => setShowMapViewer(true)}
+          onPress={() => setPickerMode('viewer')}
           style={{
             borderRadius: 12,
             overflow: 'hidden',
@@ -364,19 +466,36 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
             showControls={false}
             style={{ borderWidth: 0 }}
           />
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 10, paddingVertical: 7 }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 6,
+              paddingHorizontal: 10,
+              paddingVertical: 7,
+            }}
+          >
             <Ionicons name="location" size={14} color={c.primary} />
             <View style={{ flex: 1 }}>
-              <Text style={{ color: c.text, fontWeight: '700', fontSize: scaleFont(12.5) }} numberOfLines={1}>
+              <Text
+                style={{ color: c.text, fontWeight: '700', fontSize: scaleFont(12.5) }}
+                numberOfLines={1}
+              >
                 {pollLocation.name}
               </Text>
               {!!pollLocation.address && (
-                <Text style={{ color: c.textSecondary, fontSize: scaleFont(11) }} numberOfLines={1}>
+                <Text
+                  style={{ color: c.textSecondary, fontSize: scaleFont(11) }}
+                  numberOfLines={1}
+                >
                   {pollLocation.address}
                 </Text>
               )}
+              <Text style={{ color: c.textSecondary, fontSize: scaleFont(11) }}>This device only</Text>
             </View>
-            <Text style={{ color: c.primary, fontWeight: '600', fontSize: scaleFont(11.5) }}>View map</Text>
+            <Text style={{ color: c.primary, fontWeight: '600', fontSize: scaleFont(11.5) }}>
+              View map
+            </Text>
           </View>
         </Pressable>
       )}
@@ -442,10 +561,10 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
       {!!error && !sheet && <Text style={{ color: c.danger }}>{error}</Text>}
 
       <View style={row}>
-        {action('More details', () => setSheet('details'))}
+        {action('More details', () => setSheet('details'), 'secondary', false, true)}
         {poll.attendance &&
           canVote &&
-          action('Create trip', openCreateSheet, true, busy)}
+          action('Create trip', openCreateSheet, 'primary', busy, true)}
       </View>
 
       {sheet && (
@@ -465,6 +584,7 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                 {poll.author ? `Posted by ${names(poll.author)} · ` : ''}
                 {voteSummary}
               </Text>
+              {errorBanner}
               <View style={{ gap: 8 }}>
                 {menuItem('bar-chart-outline', 'View votes & details', () => setSheet('details'), {
                   subtitle: 'See who voted for each option',
@@ -472,8 +592,8 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                 {canEdit &&
                   menuItem('pencil-outline', 'Edit poll', openEditSheet, {
                     subtitle: poll.attendance
-                      ? 'Update poll question'
-                      : 'Update question, options, or multi-select',
+                      ? 'Update question, location, or reset votes'
+                      : 'Update question, options, order, location, or settings',
                   })}
                 {canToggleClose &&
                   menuItem(
@@ -506,19 +626,50 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                   subtitle: 'Send poll summary outside chat',
                 })}
                 {canDelete &&
-                  menuItem('trash-outline', 'Delete poll', confirmDelete, {
-                    danger: true,
-                    subtitle: 'Remove this poll for everyone',
-                  })}
+                  menuItem(
+                    'trash-outline',
+                    'Delete poll',
+                    () => {
+                      setError('');
+                      setSheet('confirm_delete');
+                    },
+                    {
+                      danger: true,
+                      subtitle: 'Remove this poll for everyone',
+                    }
+                  )}
               </View>
-              {!!error && <Text style={{ color: c.danger }}>{error}</Text>}
-              {action('Cancel', dismiss, false, busy)}
+              {action('Cancel', dismiss, 'secondary', busy)}
+            </>
+          )}
+
+          {sheet === 'confirm_delete' && (
+            <>
+              <Text style={heading}>Delete poll?</Text>
+              <Text style={{ color: c.text, fontSize: scaleFont(15) }} numberOfLines={3}>
+                {poll.question}
+              </Text>
+              <Text style={small}>
+                This permanently deletes the poll and all {voteSummary} for everyone in this chat.
+              </Text>
+              {errorBanner}
+              <View style={row}>
+                {action('Cancel', () => setSheet('menu'), 'secondary', busy, true)}
+                {action(
+                  busy ? 'Deleting…' : 'Delete poll',
+                  () => void run('delete_poll', {}),
+                  'danger',
+                  busy,
+                  true
+                )}
+              </View>
             </>
           )}
 
           {sheet === 'edit' && (
             <>
               <Text style={heading}>Edit poll</Text>
+              {errorBanner}
               <Text style={{ color: c.textSecondary, fontWeight: '600' }}>Question</Text>
               <TextInput
                 accessibilityLabel="Edit poll question"
@@ -531,15 +682,38 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                 placeholder="Ask a question"
                 placeholderTextColor={c.textMuted}
               />
+
               {poll.attendance ? (
-                <Text style={small}>
-                  Trip polls keep Yes / No options so member attendance responses stay intact.
-                </Text>
+                <View style={{ gap: 8 }}>
+                  <Text style={{ color: c.textSecondary, fontWeight: '600' }}>
+                    Trip attendance options
+                  </Text>
+                  <View style={row}>
+                    {['Yes', 'No'].map(v => (
+                      <View
+                        key={v}
+                        style={{
+                          paddingHorizontal: 14,
+                          paddingVertical: 8,
+                          borderRadius: 10,
+                          backgroundColor: c.cardSecondary,
+                        }}
+                      >
+                        <Text style={{ color: c.text, fontWeight: '600' }}>{v}</Text>
+                      </View>
+                    ))}
+                  </View>
+                  <Text style={small}>
+                    Trip polls keep Yes / No options so member attendance stays intact when creating a trip.
+                  </Text>
+                </View>
               ) : (
                 <>
-                  <Text style={{ color: c.textSecondary, fontWeight: '600' }}>Options</Text>
+                  <Text style={{ color: c.textSecondary, fontWeight: '600' }}>
+                    Options ({editOptions.length}/12)
+                  </Text>
                   {editOptions.map((opt, i) => (
-                    <View key={i} style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <View key={i} style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
                       <TextInput
                         accessibilityLabel={`Edit option ${i + 1}`}
                         style={[inputStyle, { flex: 1 }]}
@@ -554,6 +728,24 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                           )
                         }
                       />
+                      <Pressable
+                        accessibilityLabel={`Move option ${i + 1} up`}
+                        accessibilityRole="button"
+                        disabled={busy || i === 0}
+                        onPress={() => moveEditOption(i, -1)}
+                        style={{ padding: 6, opacity: i === 0 ? 0.3 : 1 }}
+                      >
+                        <Ionicons name="arrow-up-outline" size={19} color={c.textSecondary} />
+                      </Pressable>
+                      <Pressable
+                        accessibilityLabel={`Move option ${i + 1} down`}
+                        accessibilityRole="button"
+                        disabled={busy || i === editOptions.length - 1}
+                        onPress={() => moveEditOption(i, 1)}
+                        style={{ padding: 6, opacity: i === editOptions.length - 1 ? 0.3 : 1 }}
+                      >
+                        <Ionicons name="arrow-down-outline" size={19} color={c.textSecondary} />
+                      </Pressable>
                       {editOptions.length > 2 && (
                         <Pressable
                           accessibilityLabel={`Remove option ${i + 1}`}
@@ -562,21 +754,18 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                           onPress={() =>
                             setEditOptions(old => old.filter((_, j) => j !== i))
                           }
-                          style={{ padding: 10 }}
+                          style={{ padding: 6 }}
                         >
-                          <Ionicons name="remove-circle-outline" size={22} color={c.danger} />
+                          <Ionicons name="remove-circle-outline" size={21} color={c.danger} />
                         </Pressable>
                       )}
                     </View>
                   ))}
-                  {editDuplicate && (
-                    <Text style={{ color: c.danger }}>Each option needs a different name.</Text>
-                  )}
                   {editOptions.length < 12 &&
                     action(
                       '+ Add option',
                       () => setEditOptions(old => [...old, { label: '', sourceIndex: -1 }]),
-                      false,
+                      'secondary',
                       busy
                     )}
                   <Pressable
@@ -595,15 +784,166 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                       size={24}
                       color={editMultiple ? c.success : c.textSecondary}
                     />
-                    <Text style={{ color: c.text, fontSize: scaleFont(16), flex: 1 }}>
+                    <Text style={{ color: c.text, fontSize: scaleFont(15), flex: 1 }}>
                       Allow multiple answers
                     </Text>
                   </Pressable>
                 </>
               )}
-              {!!error && <Text style={{ color: c.danger }}>{error}</Text>}
+
+              {/* Map Location Editor */}
+              <View style={{ gap: 8 }}>
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 6,
+                  }}
+                >
+                  <Text style={{ color: c.textSecondary, fontWeight: '600' }}>
+                    Map location (Optional)
+                  </Text>
+                  {editLocation && (
+                    <Pressable
+                      disabled={busy}
+                      onPress={() => {
+                        setEditLocation(null);
+                        setEditLocationDirty(true);
+                      }}
+                    >
+                      <Text
+                        style={{ color: c.danger, fontSize: scaleFont(13), fontWeight: '600' }}
+                      >
+                        Remove
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
+                {editLocation ? (
+                  <View
+                    style={{
+                      gap: 8,
+                      borderRadius: 12,
+                      padding: 10,
+                      backgroundColor: c.inputBackground,
+                      borderWidth: 1,
+                      borderColor: c.border,
+                    }}
+                  >
+                    <LocationMapView
+                      latitude={editLocation.latitude}
+                      longitude={editLocation.longitude}
+                      markerCoords={{
+                        latitude: editLocation.latitude,
+                        longitude: editLocation.longitude,
+                      }}
+                      zoom={14}
+                      height={96}
+                      borderRadius={10}
+                      showControls={false}
+                      onPress={() => openMapPickerFromSheet('edit')}
+                    />
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <Ionicons name="location" size={16} color={c.primary} />
+                      <View style={{ flex: 1 }}>
+                        <Text
+                          style={{ color: c.text, fontWeight: '700', fontSize: scaleFont(14) }}
+                          numberOfLines={1}
+                        >
+                          {editLocation.name}
+                        </Text>
+                        {!!editLocation.address && (
+                          <Text
+                            style={{ color: c.textSecondary, fontSize: scaleFont(12) }}
+                            numberOfLines={1}
+                          >
+                            {editLocation.address}
+                          </Text>
+                        )}
+                      </View>
+                      <Pressable
+                        disabled={busy}
+                        onPress={() => openMapPickerFromSheet('edit')}
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                          borderRadius: 8,
+                          backgroundColor: c.cardSecondary,
+                        }}
+                      >
+                        <Text
+                          style={{ color: c.primary, fontWeight: '600', fontSize: scaleFont(12) }}
+                        >
+                          Change
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={busy}
+                    onPress={() => openMapPickerFromSheet('edit')}
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 8,
+                      minHeight: 44,
+                      borderRadius: 12,
+                      backgroundColor: c.inputBackground,
+                      borderWidth: 1,
+                      borderColor: c.border,
+                    }}
+                  >
+                    <Ionicons name="map-outline" size={18} color={c.primary} />
+                    <Text
+                      style={{ color: c.primary, fontWeight: '600', fontSize: scaleFont(14) }}
+                    >
+                      Add location on map
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
+
+              {voters.length > 0 && (
+                <Pressable
+                  accessibilityRole="checkbox"
+                  accessibilityLabel="Reset existing votes"
+                  accessibilityState={{ checked: editResetVotes }}
+                  disabled={busy}
+                  onPress={() => {
+                    Keyboard.dismiss();
+                    setEditResetVotes(v => !v);
+                  }}
+                  style={{ flexDirection: 'row', alignItems: 'center', gap: 12, minHeight: 44 }}
+                >
+                  <Ionicons
+                    name={editResetVotes ? 'checkbox' : 'square-outline'}
+                    size={24}
+                    color={editResetVotes ? c.danger : c.textSecondary}
+                  />
+                  <View style={{ flex: 1 }}>
+                    <Text style={{ color: c.text, fontSize: scaleFont(15) }}>
+                      Reset existing votes ({voters.length})
+                    </Text>
+                    <Text style={small}>
+                      Clear current votes so members vote again on the updated poll
+                    </Text>
+                  </View>
+                </Pressable>
+              )}
+
+              {!!editValidationError && (
+                <Text style={{ color: c.danger, fontSize: scaleFont(13) }}>
+                  {editValidationError}
+                </Text>
+              )}
+
               <View style={row}>
-                {action('Cancel', () => setSheet('menu'), false, busy)}
+                {action('Cancel', () => setSheet('menu'), 'secondary', busy, true)}
                 {action(
                   busy ? 'Saving…' : 'Save changes',
                   () => {
@@ -611,17 +951,21 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                     void run(
                       'edit_poll',
                       poll.attendance
-                        ? { title: editQuestion.trim() }
+                        ? { title: editQuestion.trim(), answer: editResetVotes }
                         : {
                             title: editQuestion.trim(),
                             labels: trimmedEditOptions.map(o => o.label),
                             multi: editMultiple,
                             selected: trimmedEditOptions.map(o => o.sourceIndex),
-                          }
+                            answer: editResetVotes,
+                          },
+                      undefined,
+                      editLocationDirty ? editLocation : undefined
                     );
                   },
-                  true,
-                  busy || editInvalid
+                  'primary',
+                  busy || editInvalid,
+                  true
                 )}
               </View>
             </>
@@ -630,6 +974,7 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
           {sheet === 'create' && (
             <>
               <Text style={heading}>Create trip</Text>
+              {errorBanner}
               <Text style={{ color: c.text, fontSize: scaleFont(16) }}>{poll.question}</Text>
               <TextInput
                 accessibilityLabel="Trip name"
@@ -644,7 +989,7 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
               <Pressable
                 accessibilityRole="button"
                 disabled={busy}
-                onPress={() => setShowTripLocPicker(true)}
+                onPress={() => openMapPickerFromSheet('create')}
                 style={{
                   flexDirection: 'row',
                   alignItems: 'center',
@@ -656,12 +1001,30 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                   borderColor: c.border,
                 }}
               >
-                <Ionicons name={tripLocation ? 'location' : 'map-outline'} size={18} color={c.primary} />
-                <Text style={{ flex: 1, color: tripLocation ? c.text : c.primary, fontWeight: '600', fontSize: scaleFont(14) }} numberOfLines={1}>
+                <Ionicons
+                  name={tripLocation ? 'location' : 'map-outline'}
+                  size={18}
+                  color={c.primary}
+                />
+                <Text
+                  style={{
+                    flex: 1,
+                    color: tripLocation ? c.text : c.primary,
+                    fontWeight: '600',
+                    fontSize: scaleFont(14),
+                  }}
+                  numberOfLines={1}
+                >
                   {tripLocation ? tripLocation.name : 'Select destination on map (Optional)'}
                 </Text>
                 {tripLocation && (
-                  <Pressable onPress={() => setTripLocation(null)}>
+                  <Pressable
+                    hitSlop={8}
+                    onPress={e => {
+                      e.stopPropagation?.();
+                      setTripLocation(null);
+                    }}
+                  >
                     <Ionicons name="close-circle" size={18} color={c.textMuted} />
                   </Pressable>
                 )}
@@ -672,36 +1035,32 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                   {names(id)}
                 </Text>
               ))}
-              {!!error && <Text style={{ color: c.danger }}>{error}</Text>}
-              {action(
-                'Create trip',
-                () => {
-                  Keyboard.dismiss();
-                  void (async () => {
-                    if (tripLocation) {
-                      await saveTripRouteMeta(`pending_poll_${poll.id}`, {
-                        destination_location: tripLocation.name,
-                        destination_latitude: tripLocation.latitude,
-                        destination_longitude: tripLocation.longitude,
-                        route_stops: [
-                          {
-                            id: `stop_${Date.now().toString(36)}`,
-                            name: tripLocation.name,
-                            address: tripLocation.address || null,
-                            latitude: tripLocation.latitude,
-                            longitude: tripLocation.longitude,
-                            order: 0,
-                          },
-                        ],
-                      });
-                    }
-                    await run('create', { title: title.trim(), roster: yes });
-                  })();
-                },
-                true,
-                busy || !title.trim() || !yes.includes(me) || !canVote
-              )}
-              {action('Cancel', dismiss, false, busy)}
+              <View style={row}>
+                {action('Cancel', dismiss, 'secondary', busy, true)}
+                {action(
+                  busy ? 'Creating…' : 'Create trip',
+                  () => {
+                    Keyboard.dismiss();
+                    void run(
+                      'create',
+                      { title: title.trim(), roster: yes },
+                      tripLocation
+                        ? {
+                            destination_location: tripLocation.name,
+                            destination_latitude: tripLocation.latitude,
+                            destination_longitude: tripLocation.longitude,
+                            route_stops: [
+                              { ...tripLocation, id: 'destination_' + poll.id, order: 0 },
+                            ],
+                          }
+                        : undefined
+                    );
+                  },
+                  'primary',
+                  busy || !title.trim() || !yes.includes(me) || !canVote,
+                  true
+                )}
+              </View>
             </>
           )}
 
@@ -722,36 +1081,42 @@ export default function GroupPollMessage({ poll, me, members, active, time, subm
                   <Text style={small}>{answers[i].map(names).join(', ') || 'No votes'}</Text>
                 </View>
               ))}
-              {action('Done', dismiss, false, busy)}
+              {action('Done', dismiss, 'secondary', busy)}
             </>
           )}
         </StandardBottomSheet>
       )}
 
-      {showMapViewer && pollLocation && (
+      {pickerMode === 'viewer' && pollLocation && (
         <LocationPickerModal
           visible
-          onClose={() => setShowMapViewer(false)}
+          onClose={() => setPickerMode(null)}
           mode="viewer"
           initialLocation={pollLocation}
         />
       )}
 
-      {showTripLocPicker && (
+      {(pickerMode === 'edit' || pickerMode === 'create') && (
         <LocationPickerModal
           visible
-          onClose={() => setShowTripLocPicker(false)}
+          onClose={closeMapPicker}
           mode="location"
-          title="Select Trip Destination"
-          initialLocation={tripLocation}
+          title={pickerMode === 'edit' ? 'Select Poll Location' : 'Select Trip Destination'}
+          initialLocation={pickerMode === 'edit' ? editLocation : tripLocation}
           onConfirmLocation={sel => {
             if (sel.latitude === null || sel.longitude === null) return;
-            setTripLocation({
+            const meta: SavedLocationMeta = {
               name: sel.title || sel.label,
               address: sel.subtitle || null,
               latitude: sel.latitude,
               longitude: sel.longitude,
-            });
+            };
+            if (pickerMode === 'edit') {
+              setEditLocation(meta);
+              setEditLocationDirty(true);
+            } else {
+              setTripLocation(meta);
+            }
           }}
         />
       )}

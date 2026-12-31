@@ -110,7 +110,7 @@ export default function TripRoutePlanner({
             </Text>
             <Text style={[styles.headerSub, { color: colors.textSecondary, fontSize: sf(11.5) }]} numberOfLines={1}>
               {normalized.length === 0
-                ? 'Add stops with date & time to plan the route'
+                ? editable ? 'Add stops with date & time to plan the route' : 'No stops planned yet'
                 : `${normalized.length} ${normalized.length === 1 ? 'stop' : 'stops'}${
                     totalDistance > 0 ? ` · ~${formatRouteDistance(totalDistance)} route` : ''
                   }`}

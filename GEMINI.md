@@ -52,4 +52,8 @@
 - This automatically connects over Tailscale (`100.75.151.89`), scans open wireless debugging ports, fetches/caches the release APK, directly updates the app (`adb install -r -d`) without data loss, and launches it automatically.
 - Do NOT prompt the user for repetitive connection instructions or just save APK files; perform the complete deployment automatically.
 
+## 10. Version Bump Rule
+- **Do NOT bump the app version or build number** (`app.json`, `package.json`, `Info.plist`, `build.gradle`, `appUpdateService.ts`, or `scripts/sync-version.js`) during regular feature work, fixes, commits, or test/dev builds.
+- Only change/increment the version when the user explicitly requests building an APK **for release**.
+
 

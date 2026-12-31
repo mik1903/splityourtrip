@@ -26,6 +26,7 @@ import {
   saveFriendSettings,
   FriendSettingsData,
 } from '../../../src/services/friendSettings';
+import { isSpending, spendingTotal } from '../../../src/services/spending';
 import { blockUser, unblockUser, isTripBlockedBilateral } from '../../../src/services/blockService';
 
 export default function FriendSettingsScreen() {
@@ -55,8 +56,8 @@ export default function FriendSettingsScreen() {
   const [savedSuccess, setSavedSuccess] = useState(false);
 
   // Calculate shared activity
-  const friendExpenses = expenses.filter(e => e.trip_id === id);
-  const totalAmountPaise = friendExpenses.reduce((sum, e) => sum + e.amount, 0);
+  const friendExpenses = expenses.filter(e => e.trip_id === id && isSpending(e));
+  const totalAmountPaise = spendingTotal(friendExpenses);
 
   useEffect(() => {
     // Check if the trip itself is blocked in remote/state

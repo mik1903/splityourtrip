@@ -11,6 +11,7 @@ import { useRouter } from 'expo-router';
 import { useTheme } from '../theme/useThemeStore';
 import { useResponsive } from '../theme/responsive';
 import { formatCurrencyAmount } from '../services/currency';
+import { isSpending, spendingTotal } from '../services/spending';
 import LocationMapView, { MapPolyline } from './LocationMapView';
 import PrivateImage from './PrivateImage';
 import TripRoutePlanner from './TripRoutePlanner';
@@ -35,6 +36,7 @@ export interface TripMapAnalysisProps {
   expenses: Expense[];
   memberNamesMap: Record<string, string>;
   onUpdateRouteStops: (stops: TripRouteStop[]) => Promise<void> | void;
+  canEditRoute?: boolean;
 }
 
 function getCategoryStyle(category?: string): {
@@ -86,9 +88,10 @@ interface ExpensePinGroup {
 
 export default function TripMapAnalysis({
   trip,
-  expenses,
+  expenses: tripExpenses,
   memberNamesMap,
   onUpdateRouteStops,
+  canEditRoute = true,
 }: TripMapAnalysisProps) {
   const router = useRouter();
   const { colors, isDark } = useTheme();
@@ -100,6 +103,7 @@ export default function TripMapAnalysis({
   const [showRouteEditor, setShowRouteEditor] = useState(false);
 
   const stops = useMemo(() => normalizeRouteStops(trip.route_stops || []), [trip.route_stops]);
+  const expenses = useMemo(() => tripExpenses.filter(isSpending), [tripExpenses]);
   const analysis = useMemo(
     () => analyzeRouteExpenses(stops, expenses),
     [stops, expenses]
@@ -107,9 +111,8 @@ export default function TripMapAnalysis({
 
   const totalTripSpentPaise = useMemo(
     () =>
-      expenses
-        .filter(e => !e.is_paused && e.status !== 'paused' && !e.is_disputed)
-        .reduce((sum, e) => sum + (Number(e.amount) || 0), 0),
+      spendingTotal(expenses
+        .filter(e => !e.is_paused && e.status !== 'paused' && !e.is_disputed)),
     [expenses]
   );
 
@@ -374,9 +377,11 @@ export default function TripMapAnalysis({
           ]}
           onPress={() => setShowRouteEditor(v => !v)}
         >
-          <Ionicons name={showRouteEditor ? 'map' : 'create-outline'} size={14} color={colors.primary} />
+          <Ionicons name={showRouteEditor ? 'map' : canEditRoute ? 'create-outline' : 'eye-outline'} size={14} color={colors.primary} />
           <Text style={[styles.editRouteText, { color: colors.primary, fontSize: sf(12) }]}>
-            {showRouteEditor ? 'Hide Editor' : 'Edit Route'}
+            {canEditRoute
+              ? showRouteEditor ? 'Hide Editor' : 'Edit Route'
+              : showRouteEditor ? 'Hide Route' : 'View Route'}
           </Text>
         </TouchableOpacity>
       </View>
@@ -590,17 +595,21 @@ export default function TripMapAnalysis({
               No Route or Location Pins Yet
             </Text>
             <Text style={[styles.emptyMapSub, { color: colors.textSecondary, fontSize: sf(12.5) }]}>
-              Add stops to plan your trip route, or tag locations & photos when adding expenses to see them pinned here.
+              {canEditRoute
+                ? 'Add stops to plan your trip route, or tag locations & photos when adding expenses to see them pinned here.'
+                : 'Only trip admins can plan the route. Tag locations & photos when adding expenses to see them pinned here.'}
             </Text>
-            <TouchableOpacity
-              style={[styles.emptyMapBtn, { backgroundColor: colors.primary }]}
-              onPress={() => setShowRouteEditor(true)}
-            >
-              <Ionicons name="add-circle-outline" size={16} color={primaryFg} />
-              <Text style={[styles.emptyMapBtnText, { color: primaryFg, fontSize: sf(13.5) }]}>
-                Plan Trip Route
-              </Text>
-            </TouchableOpacity>
+            {canEditRoute && (
+              <TouchableOpacity
+                style={[styles.emptyMapBtn, { backgroundColor: colors.primary }]}
+                onPress={() => setShowRouteEditor(true)}
+              >
+                <Ionicons name="add-circle-outline" size={16} color={primaryFg} />
+                <Text style={[styles.emptyMapBtnText, { color: primaryFg, fontSize: sf(13.5) }]}>
+                  Plan Trip Route
+                </Text>
+              </TouchableOpacity>
+            )}
           </View>
         )}
       </View>
@@ -743,12 +752,18 @@ export default function TripMapAnalysis({
       )}
 
       {/* Inline Route Editor */}
+      {showRouteEditor && !canEditRoute && (
+        <Text style={{ color: colors.textSecondary, fontSize: sf(12.5) }}>
+          Only trip admins can change the route.
+        </Text>
+      )}
       {showRouteEditor && (
         <TripRoutePlanner
           stops={stops}
           onChangeStops={next => void onUpdateRouteStops(next)}
+          editable={canEditRoute}
           mapHeight={160}
-          title="Manage Trip Route"
+          title={canEditRoute ? 'Manage Trip Route' : 'Trip Route'}
         />
       )}
 

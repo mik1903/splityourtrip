@@ -1,6 +1,7 @@
-import { paymentAmount, paymentClaimFields, paymentParties, pendingClaimForReceiver, reserveClaimResponse } from '../services/paymentClaim';
+import { paidRequestId, paymentAmount, paymentClaimFields, paymentParties, pendingClaimForReceiver, requestPaymentProgress, reserveClaimResponse } from '../services/paymentClaim';
 import { amountInput } from '../services/receiptAmountReview';
-import { linkedSettlement } from '../services/settlementLink';
+import { linkedSettlement, messageData } from '../services/settlementLink';
+import { isSpending, spendingTotal } from '../services/spending';
 import {mediaReference} from '../services/mediaPath';
 import {supabaseUrl} from '../lib/supabase';
 import PrivateImage, {useMediaUri,readableMedia,openPrivateMedia} from './PrivateImage';
@@ -93,7 +94,7 @@ import {useGroupPollHistory} from '../features/trips/useGroupPollHistory';
 import GroupPlanningPanel from './GroupPlanningPanel';
 import { StandardBottomSheet } from './StandardBottomSheet';
 import { getFriendSettings } from '../services/friendSettings';
-import { useUpiPaymentStore } from '../features/settlements/useUpiPaymentStore';
+import { checkUpiCurrency, useUpiPaymentStore } from '../features/settlements/useUpiPaymentStore';
 import { isTripBlockedBilateral } from '../services/blockService';
 import { expenseCardSplit, splitLabel } from '../services/split';
 import { dedupeDisputeMessages, getMessageDisputeKind } from '../services/disputeMessage';
@@ -387,6 +388,7 @@ export default function ChatView({
   const [payModalVisible, setPayModalVisible] = useState(false);
   const [payAmountText, setPayAmountText] = useState('');
   const [payTargetMemberId, setPayTargetMemberId] = useState<string>('');
+  const [payRequest, setPayRequest] = useState<TripMessage | undefined>();
   const [payScreenshotUri, setPayScreenshotUri] = useState<string | null>(null);
   const [payScreenshotBase64, setPayScreenshotBase64] = useState<string | null>(null);
   const [payNote, setPayNote] = useState('');
@@ -557,10 +559,15 @@ export default function ChatView({
     () => expenses.filter(e => e.trip_id === tripId),
     [expenses, tripId]
   );
+  const requestPayments = useMemo(
+    () => messages.filter(m => m.trip_id === tripId && messageData(m).requestId),
+    [messages, tripId]
+  );
   const totalGroupSpendPaise = useMemo(
-    () => tripExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0),
+    () => spendingTotal(tripExpenses),
     [tripExpenses]
   );
+  const spendingCount = useMemo(() => tripExpenses.filter(isSpending).length, [tripExpenses]);
   const pausedExpenses = useMemo(
     () => tripExpenses.filter(e => e.is_paused || (e as any).status === 'paused' || e.is_disputed),
     [tripExpenses]
@@ -2010,7 +2017,8 @@ export default function ChatView({
   };
 
   // Open Pay Modal (with optional prefill amount and preselected target member)
-  const handleOpenPayModal = (prefillAmt?: number, targetMemberId?: string) => {
+  const handleOpenPayModal = (prefillAmt?: number, targetMemberId?: string, request?: TripMessage) => {
+    setPayRequest(request);
     setAttachmentModalVisible(false);
     setPayMemberSearch('');
     setPayPaymentMode('upi');
@@ -2144,6 +2152,7 @@ export default function ChatView({
     }
     const { payer: payerMem, receiver: targetMem } = parties;
     const targetName = targetMem.display_name;
+    if (!checkUpiCurrency(tripId)) return;
 
     setPayModalVisible(false);
 
@@ -2155,7 +2164,7 @@ export default function ChatView({
       toMemberId: targetMem?.id,
       tripId,
       tripName: currentTrip?.name,
-      currency: userCurrency,
+      requestId: paidRequestId(payRequest, payerMem, targetMem),
     });
   };
 
@@ -2196,6 +2205,7 @@ export default function ChatView({
       const targetName = targetMem.display_name;
       const payload = {
         ...paymentClaimFields(payerMem, targetMem, amountPaise, generateUUID()),
+        requestId: paidRequestId(payRequest, payerMem, targetMem),
         payerName: resolvedSenderName,
         receiverName: targetName,
         mediaUrl: remoteUrl || undefined,
@@ -2494,7 +2504,7 @@ export default function ChatView({
   const effectiveSubtitle = isPersonalChat
     ? `Your personal log • ${tripExpenses.length} ${tripExpenses.length === 1 ? 'expense' : 'expenses'}`
     : isGroup
-    ? `${tripMembers.length} ${tripMembers.length === 1 ? 'member' : 'members'} • ${tripExpenses.length} ${tripExpenses.length === 1 ? 'expense' : 'expenses'} • Total ${formatCurrencyAmount(totalGroupSpendPaise, currentTrip?.currency)}`
+    ? `${tripMembers.length} ${tripMembers.length === 1 ? 'member' : 'members'} • ${spendingCount} ${spendingCount === 1 ? 'expense' : 'expenses'} • Total ${formatCurrencyAmount(totalGroupSpendPaise, currentTrip?.currency)}`
     : displayPhone && displayPhone !== 'Linked Contact'
     ? `${displayPhone} • Split Your Trip`
     : !isGuestFriend
@@ -2869,6 +2879,7 @@ export default function ChatView({
           <FlatList
             ref={flatListRef}
             data={invertedMessages}
+            extraData={{ byId: pollFeed.byId, me: pollFeed.me }}
             keyExtractor={item => item.id}
             inverted
             initialNumToRender={PAGE_SIZE}
@@ -2947,6 +2958,7 @@ export default function ChatView({
                 me={pollMe}
                 members={tripMembers}
                 active={(currentTrip?.status ?? 'active') === 'active'}
+                isAdmin={isTripAdmin}
                 time={formatTime(item.created_at)}
                 submit={pollFeed.submit}
               />
@@ -4261,6 +4273,8 @@ export default function ChatView({
 
             const amountPaise = Number(pData.amountPaise || pData.amount_paise) || 0;
             const amtStr = formatCurrencyAmount(amountPaise, userCurrency);
+            const { paid, pending, remaining } = requestPaymentProgress(item, requestPayments, tripMembers, tripExpenses);
+            const isPaid = amountPaise > 0 && paid >= amountPaise;
             const requesterName = pData.requesterName || item.sender_name || 'Member';
             const targetName = pData.targetName || 'Member';
             const note = pData.note;
@@ -4287,7 +4301,12 @@ export default function ChatView({
                       <Ionicons name="cash" size={20} color={colors.primary} />
                     </View>
                     <View style={{ flex: 1, marginLeft: 10 }}>
-                      <Text style={[styles.settleCardTitle, { color: colors.text }]}>
+                      <Text
+                        style={[styles.settleCardTitle, { color: colors.text }]}
+                        numberOfLines={1}
+                        adjustsFontSizeToFit
+                        minimumFontScale={0.72}
+                      >
                         Payment Request: {amtStr}
                       </Text>
                       <Text style={[styles.settleCardSub, { color: colors.textSecondary }]}>
@@ -4302,10 +4321,31 @@ export default function ChatView({
                     </Text>
                   ) : null}
 
-                  {isTargetMe ? (
+                  {!isPaid && (paid > 0 || pending > 0) && ([
+                    [paid, 'paid'],
+                    [pending, 'awaiting acceptance'],
+                    [remaining, 'left'],
+                  ] as const).map(([amount, label]) => amount > 0 && (
+                    <Text
+                      key={label}
+                      style={[styles.settleNoteText, { color: colors.textSecondary }]}
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.72}
+                    >
+                      {formatCurrencyAmount(amount, userCurrency)} {label}
+                    </Text>
+                  ))}
+
+                  {isPaid ? (
+                    <View style={[styles.settleSuccessNotice, { backgroundColor: isDark ? 'rgba(16, 185, 129, 0.1)' : '#ECFDF5' }]}>
+                      <Ionicons name="checkmark-done" size={15} color={colors.success} style={{ marginRight: 6 }} />
+                      <Text style={[styles.settleSuccessText, { color: colors.success }]}>Paid</Text>
+                    </View>
+                  ) : !remaining ? null : isTargetMe ? (
                     <TouchableOpacity
                       style={[styles.payNowActionBtn, { backgroundColor: colors.primary }]}
-                      onPress={() => handleOpenPayModal(amountPaise, pData.requesterMemberId || pData.requesterId)}
+                      onPress={() => handleOpenPayModal(remaining, pData.requesterMemberId || pData.requesterId, item)}
                     >
                       <Ionicons name="card" size={17} color={colors.textOnSilver || '#B5504F'} style={{ marginRight: 6 }} />
                       <Text style={[styles.payNowActionBtnText, { color: colors.textOnSilver || '#B5504F' }]}>Pay / Settle Up</Text>
@@ -5201,7 +5241,7 @@ export default function ChatView({
 
         {/* STEP 3: Amount Input */}
         <View style={styles.payInputGroup}>
-          <Text style={[styles.payInputLabel, { color: colors.textSecondary }]}>Amount Paid (₹)</Text>
+          <Text style={[styles.payInputLabel, { color: colors.textSecondary }]}>Amount Paid ({getCurrencyInfo(userCurrency).symbol})</Text>
           <View
             style={[
               styles.payAmountInputWrapper,
@@ -5420,7 +5460,7 @@ export default function ChatView({
 
             {/* Amount Input */}
             <View style={styles.payInputGroup}>
-              <Text style={[styles.payInputLabel, { color: colors.textSecondary }]}>Amount to Receive (₹)</Text>
+              <Text style={[styles.payInputLabel, { color: colors.textSecondary }]}>Amount to Receive ({getCurrencyInfo(userCurrency).symbol})</Text>
               <View style={[styles.payAmountInputWrapper, { backgroundColor: isDark ? '#1E293B' : '#F8FAFC', borderColor: colors.border }]}>
                 <Text style={[styles.payCurrencySymbol, { color: colors.primary }]}>{getCurrencyInfo(userCurrency).symbol}</Text>
                 <TextInput
@@ -5449,13 +5489,13 @@ export default function ChatView({
                   style={[styles.quickChip, { backgroundColor: isDark ? '#334155' : '#F1F5F9' }]}
                   onPress={() => setRequestAmountText('200')}
                 >
-                  <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.text }]}>₹200</Text>
+                  <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.text }]}>{getCurrencyInfo(userCurrency).symbol}200</Text>
                 </TouchableOpacity>
                 <TouchableOpacity
                   style={[styles.quickChip, { backgroundColor: isDark ? '#334155' : '#F1F5F9' }]}
                   onPress={() => setRequestAmountText('500')}
                 >
-                  <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.text }]}>₹500</Text>
+                  <Text numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.72} style={[styles.quickChipText, { color: colors.text }]}>{getCurrencyInfo(userCurrency).symbol}500</Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -5622,7 +5662,7 @@ export default function ChatView({
                       Expenses
                     </Text>
                     <Text style={[styles.sidebarMenuSub, { color: colors.textSecondary }]}>
-                      {tripExpenses.length} {tripExpenses.length === 1 ? 'bill' : 'bills'} • Total{' '}
+                      {spendingCount} {spendingCount === 1 ? 'bill' : 'bills'} • Total{' '}
                       {formatCurrencyAmount(totalGroupSpendPaise, currentTrip?.currency)}
                     </Text>
                   </View>
@@ -6005,7 +6045,7 @@ export default function ChatView({
                     }}
                   >
                     <Text style={{ fontSize: 14, fontWeight: '700', color: '#D97706', marginRight: 4 }}>
-                      {selectedExpenseForDispute?.currency === 'USD' ? '$' : '₹'}
+                      {getCurrencyInfo(selectedExpenseForDispute?.currency || userCurrency).symbol}
                     </Text>
                     <TextInput
                       style={{ flex: 1, fontSize: 14, color: colors.text, padding: 0 }}

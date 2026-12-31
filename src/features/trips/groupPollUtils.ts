@@ -1,5 +1,12 @@
 import type { TripMessage } from '../../types/database';
 
+export type ChatPollLocation = {
+  name: string;
+  address?: string | null;
+  latitude: number;
+  longitude: number;
+};
+
 export type ChatPoll = {
   id: string;
   question: string;
@@ -10,6 +17,7 @@ export type ChatPoll = {
   attendance: boolean;
   converted: boolean;
   closed?: boolean;
+  location?: ChatPollLocation | null;
   votes: Record<string, number[]>;
 };
 
@@ -37,6 +45,40 @@ export function isLedgerTypeRejectionError(error: any): boolean {
   const code = String(error.code || '');
   const msg = String(error.message || '');
   return code === 'P0002' || /no.*found/i.test(msg);
+}
+
+export function extractPollLocation(
+  raw: any,
+  fallback?: ChatPollLocation | null
+): ChatPollLocation | null | undefined {
+  if (raw?.location && typeof raw.location.name === 'string') {
+    const lat = Number(raw.location.latitude);
+    const lng = Number(raw.location.longitude);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      return {
+        name: raw.location.name,
+        address: typeof raw.location.address === 'string' ? raw.location.address : null,
+        latitude: lat,
+        longitude: lng,
+      };
+    }
+  }
+  if (typeof raw?.location_name === 'string' && raw.location_name.trim()) {
+    const lat = Number(raw.location_latitude);
+    const lng = Number(raw.location_longitude);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      return {
+        name: raw.location_name.trim(),
+        address: null,
+        latitude: lat,
+        longitude: lng,
+      };
+    }
+  }
+  if (raw && 'location_name' in raw && raw.location_name === null) {
+    return null;
+  }
+  return fallback;
 }
 
 /**
@@ -84,6 +126,7 @@ export function planToChatPolls(
       attendance: true,
       converted: Boolean(raw.converted ?? prev?.converted),
       closed: Boolean(raw.closed ?? prev?.closed),
+      location: extractPollLocation(raw, prev?.location),
       votes,
     });
   }
@@ -118,6 +161,7 @@ export function planToChatPolls(
       attendance: false,
       converted: false,
       closed: Boolean(raw.closed ?? prev?.closed),
+      location: extractPollLocation(raw, prev?.location),
       votes,
     });
   }
@@ -200,8 +244,13 @@ export function applyOptimisticPollVote(
         typeof params.title === 'string' && params.title.trim()
           ? params.title.trim()
           : poll.question;
+      const resetVotes = params.answer === true;
       if (poll.attendance) {
-        return { ...poll, question: nextQuestion };
+        return {
+          ...poll,
+          question: nextQuestion,
+          votes: resetVotes ? {} : poll.votes,
+        };
       }
 
       const nextOptions = Array.isArray(params.labels)
@@ -214,19 +263,21 @@ export function applyOptimisticPollVote(
         : null;
 
       const nextVotes: Record<string, number[]> = {};
-      for (const [memberId, picks] of Object.entries(poll.votes)) {
-        let mapped = sourceMap
-          ? sourceMap
-              .map((oldIdx, newIdx) =>
-                oldIdx >= 0 && picks.includes(oldIdx) ? newIdx : -1
-              )
-              .filter(idx => idx >= 0)
-          : picks.filter(idx => idx >= 0 && idx < nextOptions.length);
-        if (!nextMultiple && mapped.length > 1) {
-          mapped = mapped.slice(0, 1);
-        }
-        if (mapped.length > 0) {
-          nextVotes[memberId] = mapped;
+      if (!resetVotes) {
+        for (const [memberId, picks] of Object.entries(poll.votes)) {
+          let mapped = sourceMap
+            ? sourceMap
+                .map((oldIdx, newIdx) =>
+                  oldIdx >= 0 && picks.includes(oldIdx) ? newIdx : -1
+                )
+                .filter(idx => idx >= 0)
+            : picks.filter(idx => idx >= 0 && idx < nextOptions.length);
+          if (!nextMultiple && mapped.length > 1) {
+            mapped = mapped.slice(0, 1);
+          }
+          if (mapped.length > 0) {
+            nextVotes[memberId] = mapped;
+          }
         }
       }
 

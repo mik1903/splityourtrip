@@ -1,4 +1,5 @@
 import PrivateImage from '../../../src/components/PrivateImage';
+import { isChangeWaiting } from '../../../src/services/expenseChanges';
 import { ledgerKind } from '../../../src/services/tripIdentity';
 import React, { useState } from 'react';
 import {
@@ -27,7 +28,8 @@ import { useAuthStore } from '../../../src/features/auth/useAuthStore';
 import { PaymentMode, SplitType, TripMember } from '../../../src/types/database';
 import { theme } from '../../../src/theme/colors';
 import { useTheme } from '../../../src/theme/useThemeStore';
-import { equalInputs, inputPaise, splitExact } from '../../../src/services/split';
+import ExpenseFormError from '../../../src/components/ExpenseFormError';
+import { distributeRemaining, equalInputs, inputPaise, splitExact } from '../../../src/services/split';
 import { getCurrencyInfo, formatCurrencyAmount } from '../../../src/services/currency';
 import { amountInput, editAmount, ReceiptAmountDraft, reviewAmount } from '../../../src/services/receiptAmountReview';
 import { ReceiptAmountChoices } from '../../../src/components/ReceiptAmountChoices';
@@ -625,8 +627,9 @@ export default function AddExpenseScreen() {
     memberId, shareAmount: inputPaise(customAmounts[memberId] ?? ''),
   }));
   const { valid: isCustomBalanced, diff: remainingCustom } = splitExact(customShares, parsedTotal);
+  const distributedAmounts = distributeRemaining(customAmounts, parsedTotal, selectedParticipants);
   const handleAutoDistributeRemaining = () => {
-    if (parsedTotal > 0) setCustomAmounts(equalAmounts);
+    if (distributedAmounts) setCustomAmounts(distributedAmounts);
   };
 
   const handleCustomAmountChange = (memberId: string, val: string) => {
@@ -728,6 +731,9 @@ export default function AddExpenseScreen() {
 
     setSaving(false);
     if (success) {
+      if (expenseId && await isChangeWaiting(expenseId)) {
+        Alert.alert('Saved on this phone', 'Other members will see this change after your phone reconnects.');
+      }
       if (useLocation && locationName) {
         const parts = locationName.split(',').map(p => p.trim()).filter(Boolean);
         saveRecentLocation(
@@ -813,6 +819,7 @@ export default function AddExpenseScreen() {
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       style={{ flex: 1, backgroundColor: colors.background }}
     >
+      <ExpenseFormError message={errorMsg} />
       <ScrollView
         style={[styles.container, { backgroundColor: colors.background }]}
         contentContainerStyle={[styles.content, { maxWidth: 840, width: '100%', alignSelf: 'center', paddingBottom: Math.max(insets.bottom, 24) + 120 }]}
@@ -843,12 +850,6 @@ export default function AddExpenseScreen() {
           ),
         }}
       />
-
-      {errorMsg && (
-        <View style={[styles.errorBanner, { backgroundColor: colors.dangerBg }]}>
-          <Text style={[styles.errorText, { color: colors.danger }]}>{errorMsg}</Text>
-        </View>
-      )}
 
       {/* Option to change target entity / person */}
       <View
@@ -1382,7 +1383,12 @@ export default function AddExpenseScreen() {
               </Text>
             </View>
 
-            {!isCustomBalanced && parsedTotal > 0 && (
+            {!isCustomBalanced && parsedTotal > 0 && !distributedAmounts && (
+              <Text style={[styles.distributeHint, { color: colors.textSecondary }]}>
+                Clear the amounts you want to recalculate.
+              </Text>
+            )}
+            {!isCustomBalanced && distributedAmounts && (
               <TouchableOpacity
                 style={[styles.autoDistributeBtn, { backgroundColor: colors.primary }]}
                 onPress={handleAutoDistributeRemaining}
@@ -1536,17 +1542,6 @@ const styles = StyleSheet.create({
   content: {
     padding: theme.spacing.md,
   },
-  errorBanner: {
-    backgroundColor: theme.colors.dangerBg,
-    borderRadius: theme.borderRadius.sm,
-    padding: theme.spacing.sm,
-    marginBottom: theme.spacing.md,
-  },
-  errorText: {
-    color: theme.colors.danger,
-    fontSize: 13,
-    fontWeight: '600',
-  },
   amountCard: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1686,6 +1681,10 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     flex: 1,
+  },
+  distributeHint: {
+    marginTop: 6,
+    fontSize: 11,
   },
   autoDistributeBtn: {
     marginTop: 8,

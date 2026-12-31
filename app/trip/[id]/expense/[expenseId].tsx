@@ -23,6 +23,7 @@ import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
+import { isChangeWaiting } from '../../../../src/services/expenseChanges';
 import {
   useTripStore,
   normalizeExpensesForTrip,
@@ -30,7 +31,9 @@ import {
 } from '../../../../src/features/trips/useTripStore';
 import { moveIncompleteMessage } from '../../../../src/services/expenseMove';
 import { useAuthStore } from '../../../../src/features/auth/useAuthStore';
+import { showAlert } from '../../../../src/lib/showAlert';
 import { useTheme } from '../../../../src/theme/useThemeStore';
+import ExpenseFormError from '../../../../src/components/ExpenseFormError';
 import { useResponsive } from '../../../../src/theme/responsive';
 import { AppStorage } from '../../../../src/lib/storage';
 import { equalInputs, inputPaise, splitExact } from '../../../../src/services/split';
@@ -496,7 +499,11 @@ export default function BillDetailScreen() {
         ).catch(() => {});
       }
       setIsEditing(false);
-      Alert.alert('Bill Updated', 'The bill details and member balances have been updated.');
+      if (await isChangeWaiting(expense.id)) {
+        showAlert('Saved on this phone', 'Other members will see this change after your phone reconnects.');
+      } else {
+        showAlert('Bill Updated', 'The bill details and member balances have been updated.');
+      }
     } else {
       setErrorMsg('Could not update bill. Please try again.');
     }
@@ -505,7 +512,7 @@ export default function BillDetailScreen() {
   const handleDeleteExpense = () => {
     if (!canEdit || !expense || !tripId || deleting) return;
 
-    Alert.alert(
+    showAlert(
       'Delete Bill',
       `Are you sure you want to delete "${expense.description}"? This will recalculate all member balances and remove this bill from the chat.`,
       [
@@ -517,16 +524,20 @@ export default function BillDetailScreen() {
             setDeleting(true);
             try {
               const currentUserName = profile?.full_name || profile?.name || 'Member';
-              const synced = await deleteExpense(tripId, expense.id, currentUserName);
-              if (synced) {
-                Alert.alert('Bill Deleted', 'The bill has been deleted.');
+              const deleted = await deleteExpense(tripId, expense.id, currentUserName);
+              if (deleted) {
+                if (await isChangeWaiting(expense.id)) {
+                  showAlert('Deleted on this phone', 'The bill will be removed for other members after your phone reconnects.');
+                } else {
+                  showAlert('Bill Deleted', 'The bill has been deleted.');
+                }
                 router.back();
               } else {
-                Alert.alert('Deleted on this device', 'The bill was removed locally, but the cloud deletion did not sync. Check your connection and refresh before using another device.');
+                showAlert('Bill not deleted', 'The bill is still in this trip. Refresh and try again.');
                 setDeleting(false);
               }
             } catch (e: any) {
-              Alert.alert('Error', e?.message || 'Could not delete bill.');
+              showAlert('Error', e?.message || 'Could not delete bill.');
               setDeleting(false);
             }
           },
@@ -844,6 +855,7 @@ export default function BillDetailScreen() {
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         style={{ flex: 1 }}
       >
+        <ExpenseFormError message={errorMsg} />
         <ScrollView
           style={{ flex: 1 }}
           contentContainerStyle={[
@@ -889,12 +901,6 @@ export default function BillDetailScreen() {
           </Text>
         </View>
       </View>
-
-      {errorMsg && (
-        <View style={[styles.errorBanner, { backgroundColor: colors.dangerBg }]}>
-          <Text style={[styles.errorText, { color: colors.danger }]}>{errorMsg}</Text>
-        </View>
-      )}
 
       {/* VIEW MODE */}
       {!isEditing ? (
@@ -2400,15 +2406,6 @@ const styles = StyleSheet.create({
   editToggleBtnText: {
     fontSize: 12,
     fontWeight: '700',
-  },
-  errorBanner: {
-    padding: 12,
-    borderRadius: 10,
-    marginBottom: 12,
-  },
-  errorText: {
-    fontSize: 13,
-    fontWeight: '600',
   },
   heroCard: {
     borderRadius: 20,
