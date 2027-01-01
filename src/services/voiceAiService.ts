@@ -2,7 +2,7 @@ import { findMyMember } from './tripIdentity';
 import { calculateSettlement, validateTripBalances } from './settle';
 import { formatCurrencyAmount } from './currency';
 import { Platform } from 'react-native';
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 import { AppStorage } from '../lib/storage';
 import { TripMember, TripBalanceRow } from '../types/database';
 import { matchVoiceTrip, parseSpokenAmount, parseVoiceExpense, matchesContactName, normalizePhonetic } from './voiceExpenseParser';

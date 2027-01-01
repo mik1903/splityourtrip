@@ -9,7 +9,7 @@ import { isSpending, spendingTotal } from '../src/services/spending';
 const mockStorage = new Map<string, string>();
 jest.mock('react-native', () => ({ Platform: { OS: 'ios' }, Linking: {}, Share: {}, Alert: {} }));
 jest.mock('expo-location', () => ({}));
-jest.mock('expo-file-system', () => ({}));
+jest.mock('expo-file-system/legacy', () => ({}));
 jest.mock('expo-document-picker', () => ({}));
 jest.mock('../src/lib/storage', () => ({ AppStorage: {
   getItem: async (key: string) => mockStorage.get(key) ?? null,

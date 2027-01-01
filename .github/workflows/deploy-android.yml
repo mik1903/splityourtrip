@@ -21,6 +21,7 @@ on:
     branches:
       - main
       - 'feat/**'
+      - 'release/android-16kb-91'
     paths:
       - 'app/**'
       - 'src/**'
@@ -59,20 +60,16 @@ jobs:
           distribution: 'zulu'
           java-version: '17'
 
-      - name: 4. Install Gradle 8.7 with High-Speed Mirror Fallback
-        run: |
-          sudo mkdir -p /opt/gradle
-          curl -fSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" -o /tmp/gradle-8.7-bin.zip https://mirrors.cloud.tencent.com/gradle/gradle-8.7-bin.zip || \
-          curl -fSL --retry 3 --retry-delay 2 -A "Mozilla/5.0" -o /tmp/gradle-8.7-bin.zip https://repo.huaweicloud.com/gradle/gradle-8.7-bin.zip
-          sudo unzip -q -o /tmp/gradle-8.7-bin.zip -d /opt/gradle
-          echo "/opt/gradle/gradle-8.7/bin" >> $GITHUB_PATH
-          chmod +x android/gradlew
+      - name: 4. Prepare Android Gradle wrapper
+        run: chmod +x android/gradlew
 
       - name: 5. Install Node dependencies
         run: npm ci
 
-      - name: 5b. Patch expo-modules-core for SDK 36 Compatibility
-        run: node scripts/patch-expo-sdk36.js
+      - name: 5b. Verify TypeScript and unit tests
+        run: |
+          npx tsc --noEmit
+          npx jest --runInBand
 
       - name: 6. Generate .env Configuration
         run: |
@@ -88,16 +85,30 @@ jobs:
           fi
           APP_VERSION=$(node -p "require('./app.json').expo.version || '1.0.80'")
           echo "Setting Android versionCode to: $BUILD_NUM and versionName to: $APP_VERSION"
+          export BUILD_NUM
           echo "BUILD_NUM=$BUILD_NUM" >> $GITHUB_ENV
           echo "APP_VERSION=$APP_VERSION" >> $GITHUB_ENV
 
-          # Synchronize all configuration files before building
-          node scripts/sync-version.js "$APP_VERSION" "$BUILD_NUM"
+          # Android-only build code: do not change the submitted iOS build.
+          node -e 'const fs=require("fs"); const p=require("./app.json"); p.expo.android.versionCode=Number(process.env.BUILD_NUM); fs.writeFileSync("app.json",JSON.stringify(p,null,2)+"\n")'
 
       - name: 8. Build Android Production App Bundle (AAB) & APK
         run: |
           cd android
-          gradle bundleRelease assembleRelease --no-daemon -Dorg.gradle.internal.http.socketTimeout=60000 -Dorg.gradle.internal.http.connectionTimeout=60000
+          ./gradlew bundleRelease assembleRelease --no-daemon -Dorg.gradle.internal.http.socketTimeout=60000 -Dorg.gradle.internal.http.connectionTimeout=60000
+
+      - name: 8b. Verify 16 KB support of signed Android binaries
+        run: |
+          AAB=$(find android/app/build/outputs/bundle/release -name '*.aab' -type f | head -1)
+          APK=$(find android/app/build/outputs/apk/release -name '*.apk' -type f | head -1)
+          test -n "$AAB" && test -n "$APK"
+          python3 scripts/verify-android-16kb.py "$AAB" "$APK"
+          curl -fL --retry 3 -o /tmp/bundletool.jar https://github.com/google/bundletool/releases/download/1.18.2/bundletool-all-1.18.2.jar
+          java -jar /tmp/bundletool.jar dump config --bundle="$AAB" | tee /tmp/splityourtrip-bundle-config.txt
+          grep 'PAGE_ALIGNMENT_16K' /tmp/splityourtrip-bundle-config.txt
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$APK"
+          jarsigner -verify "$AAB"
 
       - name: 9. Upload Artifacts (AAB & APK)
         uses: actions/upload-artifact@v4
@@ -109,7 +120,7 @@ jobs:
           retention-days: 30
 
       - name: 10. Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feat/')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feat/') || github.ref == 'refs/heads/release/android-16kb-91'
         uses: softprops/action-gh-release@v2
         with:
           files: |
@@ -118,7 +129,7 @@ jobs:
           name: SplitYourTrip Android ${{ github.ref_name || format('v{0} (Build {1})', env.APP_VERSION, env.BUILD_NUM) }}
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v{0}-android-{1}', env.APP_VERSION, env.BUILD_NUM) }}
           draft: false
-          prerelease: false
+          prerelease: ${{ github.ref == 'refs/heads/release/android-16kb-91' }}
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

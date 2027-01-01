@@ -1,5 +1,5 @@
 import { NativeModules, NativeEventEmitter, Platform } from 'react-native';
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 import { parseUpiReceipt, ParsedPayment } from './upiParser';
 import { receiptPageText, type ReceiptPage } from './receiptLayout';
 import { supabase } from '../lib/supabase';
@@ -211,7 +211,7 @@ async function prepareImageDataUrl(
   // Fast path: small screenshots (<450KB) don't need native decode/re-encode overhead.
   if (typeof FileSystem.getInfoAsync === 'function' && !imageUri.startsWith('content://')) {
     try {
-      const info = await FileSystem.getInfoAsync(imageUri, { size: true });
+      const info = await FileSystem.getInfoAsync(imageUri);
       if (info.exists && typeof (info as any).size === 'number' && (info as any).size > 0 && (info as any).size <= SMALL_FILE_DIRECT_READ_BYTES) {
         const raw = await FileSystem.readAsStringAsync(imageUri, {
           encoding: FileSystem.EncodingType.Base64,

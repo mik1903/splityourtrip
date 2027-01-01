@@ -43,7 +43,7 @@ export function formatCurrencyAmount(amountPaise: number, currencyCode?: string 
     fractionDigits = new Intl.NumberFormat(undefined, {
       style: 'currency',
       currency: info.code,
-    }).resolvedOptions().maximumFractionDigits;
+    }).resolvedOptions().maximumFractionDigits ?? 2;
   } catch {}
   const hasFraction = fractionDigits > 0 && Math.abs(Math.round(amountPaise)) % 100 !== 0;
   const units = unitsValue.toLocaleString(undefined, {

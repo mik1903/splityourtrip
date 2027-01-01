@@ -2,7 +2,7 @@ import { describe, expect, jest, test } from '@jest/globals';
 import { buildStructuredBalanceItems, fallbackLocalVoiceParser } from '../src/services/voiceAiService';
 
 jest.mock('react-native', () => ({ Platform: { OS: 'ios' } }));
-jest.mock('expo-file-system', () => ({}), { virtual: true });
+jest.mock('expo-file-system/legacy', () => ({}), { virtual: true });
 jest.mock('../src/lib/storage', () => ({ AppStorage: { getItem: async () => null } }));
 
 function context(nets: number[], id = 'goa') {

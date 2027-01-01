@@ -20,7 +20,7 @@
     },
     "android": {
       "package": "com.splityourtrip",
-      "versionCode": 90,
+      "versionCode": 91,
       "adaptiveIcon": {
         "backgroundColor": "#2B2F36",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
@@ -114,6 +114,7 @@
       "eas": {
         "projectId": "splitYourTrip"
       }
-    }
+    },
+    "newArchEnabled": false
   }
 }

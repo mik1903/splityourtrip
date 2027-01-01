@@ -1,5 +1,5 @@
 import { Platform, Share, Alert } from 'react-native';
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 import * as DocumentPicker from 'expo-document-picker';
 import { AppStorage } from '../lib/storage';
 import { useTripStore, Trip, TripMember, Expense } from '../features/trips/useTripStore';

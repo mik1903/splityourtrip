@@ -28,7 +28,7 @@ import { checkUpiCurrency, useUpiPaymentStore } from '../features/settlements/us
 import { TripMember, PaymentMode } from '../types/database';
 import { AppStorage } from '../lib/storage';
 import { requestCloudProcessingConsent } from '../lib/cloudProcessingConsent';
-import * as FileSystem from 'expo-file-system';
+import * as FileSystem from 'expo-file-system/legacy';
 import { scaleFont, moderateScale, useResponsive } from '../theme/responsive';
 import { formatCurrencyAmount, getUserCurrencyPreference } from '../services/currency';
 import {

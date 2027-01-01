@@ -830,7 +830,7 @@ export default function AddExpenseScreen() {
       <Stack.Screen
         options={{
           title: expenseId ? 'Edit Expense' : 'Add Expense',
-          headerBackTitleVisible: false,
+          headerBackButtonDisplayMode: 'minimal',
           headerBackTitle: 'Back',
           headerLeft: () => (
             <TouchableOpacity

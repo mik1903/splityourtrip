@@ -3,7 +3,7 @@ import { splitEqual } from '../src/services/split';
 import { runVoiceCopilot, buildRemoteCopilotContacts } from '../src/services/voiceAiService';
 
 jest.mock('react-native', () => ({ Platform: { OS: 'android' } }));
-jest.mock('expo-file-system', () => ({}), { virtual: true });
+jest.mock('expo-file-system/legacy', () => ({}), { virtual: true });
 jest.mock('../src/lib/storage', () => ({ AppStorage: { getItem: async () => null, setItem: async () => {} } }));
 
 const trip = { id: 'goa', name: 'Goa', currency: 'INR', trip_type: 'group' };

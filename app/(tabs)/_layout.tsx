@@ -63,7 +63,8 @@ function AccountTabs({viewer}:{viewer:string}) {
   const setVoiceModalOpen = useTripStore(s => s.setVoiceModalOpen);
   const [expenseModalVisible, setExpenseModalVisible] = useState(false);
   const { openExpense } = useGlobalSearchParams<{ openExpense?: string }>();
-  const [section, screen] = useSegments();
+  const segments: readonly string[] = useSegments();
+  const [section, screen] = segments;
   useEffect(() => {
     if (section !== '(tabs)' || screen || openExpense !== 'true') return;
     router.setParams({ openExpense: undefined });

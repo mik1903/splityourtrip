@@ -24,7 +24,7 @@ describe('Optimized receiptOcr pipeline', () => {
         }
       },
     }));
-    jest.doMock('expo-file-system', () => ({
+    jest.doMock('expo-file-system/legacy', () => ({
       EncodingType: { Base64: 'base64' },
       getInfoAsync: jest.fn(async () => ({ exists: false })),
       readAsStringAsync: jest.fn(async () => ''),
@@ -79,7 +79,7 @@ describe('Optimized receiptOcr pipeline', () => {
         }
       },
     }));
-    jest.doMock('expo-file-system', () => ({
+    jest.doMock('expo-file-system/legacy', () => ({
       EncodingType: { Base64: 'base64' },
       getInfoAsync: jest.fn(async () => ({ exists: true, size: 1000 })),
       readAsStringAsync: jest.fn(async () => 'AAAA'),
@@ -133,7 +133,7 @@ describe('Optimized receiptOcr pipeline', () => {
         }
       },
     }));
-    jest.doMock('expo-file-system', () => ({
+    jest.doMock('expo-file-system/legacy', () => ({
       EncodingType: { Base64: 'base64' },
       getInfoAsync: jest.fn(async () => ({ exists: true, size: 50_000 })),
       readAsStringAsync: jest.fn(async () => 'ZmFrZUJhc2U2NA=='),

@@ -884,10 +884,10 @@ class SplitOcrModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
-    override fun onActivityResult(activity: Activity?, requestCode: Int, resultCode: Int, data: Intent?) {}
+    override fun onActivityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?) {}
 
-    override fun onNewIntent(intent: Intent?) {
-        intent?.let { handleIntent(it) }
+    override fun onNewIntent(intent: Intent) {
+        handleIntent(intent)
     }
 
     fun handleIntent(intent: Intent) {

@@ -1,6 +1,6 @@
 import { describe, test, expect, jest } from '@jest/globals';
 
-jest.mock('expo-file-system', () => ({
+jest.mock('expo-file-system/legacy', () => ({
   uploadAsync: jest.fn(),
   getInfoAsync: jest.fn(),
 }), { virtual: true });
