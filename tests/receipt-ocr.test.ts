@@ -90,8 +90,11 @@ describe('Optimized receiptOcr pipeline', () => {
 
     const { recognizeTextFromImage } = require('../src/services/receiptOcr');
     const text = await recognizeTextFromImage('/tmp/probe.jpg', { localOnly: true });
+    const { extractPaymentFromScreenshot } = require('../src/services/receiptOcr');
+    const denied = await extractPaymentFromScreenshot('/tmp/probe-declined.jpg', null, { allowCloud: false });
+    expect(denied.rawText).toBe('');
     expect(text).toBe('');
-    expect(mockRecognizeText).toHaveBeenCalledTimes(1);
+    expect(mockRecognizeText).toHaveBeenCalledTimes(2);
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
@@ -141,7 +144,7 @@ describe('Optimized receiptOcr pipeline', () => {
 
     const { extractPaymentFromScreenshot } = require('../src/services/receiptOcr');
 
-    const res = await extractPaymentFromScreenshot('/tmp/ios_gpay.png');
+    const res = await extractPaymentFromScreenshot('/tmp/ios_gpay.png', null, { allowCloud: true });
     expect(res.parsed.amountPaise).toBe(24500);
     expect(abortedSignals.length).toBe(1);
     expect(mockInvoke).not.toHaveBeenCalled();
@@ -149,7 +152,7 @@ describe('Optimized receiptOcr pipeline', () => {
     (global as any).fetch = jest.fn(async () => ({
       json: async () => ({ ParsedResults: [{ ParsedText: 'Paid to Cafe\n7500' }] }),
     }));
-    const ambiguous = await extractPaymentFromScreenshot('/tmp/ios_unclear.png');
+    const ambiguous = await extractPaymentFromScreenshot('/tmp/ios_unclear.png', null, { allowCloud: true });
     expect(ambiguous.parsed.amountChoicesPaise).toEqual([750000, 50000]);
     expect(ambiguous.parsed.amountPaise).toBeUndefined();
     expect(mockInvoke).not.toHaveBeenCalled();
@@ -158,9 +161,9 @@ describe('Optimized receiptOcr pipeline', () => {
     (global as any).fetch = jest.fn(async () => ({
       json: async () => ({ ParsedResults: [{ ParsedText: 'Unreadable blur' }] }),
     }));
-    await extractPaymentFromScreenshot('/tmp/blur1.png');
+    await extractPaymentFromScreenshot('/tmp/blur1.png', null, { allowCloud: true });
     expect(mockInvoke).toHaveBeenCalledTimes(1);
-    await extractPaymentFromScreenshot('/tmp/blur2.png');
+    await extractPaymentFromScreenshot('/tmp/blur2.png', null, { allowCloud: true });
     expect(mockInvoke).toHaveBeenCalledTimes(1);
   });
 });

@@ -34,7 +34,9 @@ const POLICY_SECTIONS: PolicySection[] = [
       'Trips & Expenses: We store your trip titles, dates, expense descriptions, amounts, categories, currency choices, and member split allocations.',
       'Settlement Details: Optional UPI IDs and payment confirmation notes used by group members to settle debts directly.',
       'Receipt Images (Optional): Bill photos you choose to capture or upload with an expense for record keeping.',
-      'Device Permissions (Optional): Camera & Media (to scan receipts or upload trip cover photos), Contacts (READ_CONTACTS, strictly optional to select friends locally — your contact book is NEVER uploaded or sold to anyone).',
+      'Device Permissions (Optional): Camera & Media for receipts/cover photos; Contacts for local friend selection. A contact you deliberately add to a trip may be saved with that trip; the device address book is not sent as AI context.',
+      'Optional location: selected coordinates, destinations, route stops and poll or expense locations can be saved with your trip.',
+      'Optional cloud AI and OCR: with your permission, voice, messages, relevant trip/member/expense and balance context, or a selected receipt image and extracted payment information may be sent to the processors below. Decline to use normal expense entry or local scanning where available.',
     ],
   },
   {
@@ -59,7 +61,9 @@ const POLICY_SECTIONS: PolicySection[] = [
     content: [
       'Trip Members Only: Your expenses and uploaded receipts are shared strictly with the authorized participants of that specific trip.',
       'No Data Brokers: MJ Studios does not sell, rent, monetize, or broker your personal information or financial data to any advertisers or third-party brokers.',
-      'Infrastructure Partners: We rely on trusted enterprise infrastructure (Supabase for encrypted database storage & Google Identity for secure OAuth). All data transmissions use HTTPS/TLS 1.3 encryption.',
+      'Infrastructure Partners: Supabase for account/data sync, Google Identity for sign-in, and Expo/Firebase for push notifications.',
+      'Optional processors: OCR.space and Groq for receipt recognition; Groq for AI assistant; Groq, Hugging Face or Wit.ai for configured voice transcription; browser speech recognition on web. Each handles data under its applicable privacy terms.',
+      'Map services: OpenStreetMap/Nominatim, Overpass, Photon/Komoot, Geoapify, CARTO and Esri may receive place queries and coordinates for location and map features. A connected Google Drive may store your optional personal backup.',
     ],
   },
   {

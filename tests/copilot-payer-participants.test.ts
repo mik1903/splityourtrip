@@ -1,6 +1,6 @@
 import { calculateSettlement } from '../src/services/settle';
 import { splitEqual } from '../src/services/split';
-import { runVoiceCopilot } from '../src/services/voiceAiService';
+import { runVoiceCopilot, buildRemoteCopilotContacts } from '../src/services/voiceAiService';
 
 jest.mock('react-native', () => ({ Platform: { OS: 'android' } }));
 jest.mock('expo-file-system', () => ({}), { virtual: true });
@@ -85,4 +85,14 @@ describe('Copilot payer and split participants', () => {
     expect(await addExpense('Add 900 for dinner in Goa paid by me and split with Ravi'))
       .toMatchObject({ paidByMemberId: 'asha', participants: ['asha', 'ravi'] });
   });
+});
+
+
+test('remote AI contact context minimizes fields and includes only prompt-matched selected contacts', () => {
+  const selected = [
+    { id: 'friend-1', name: 'Rohan', phoneNumber: '0000000001' },
+    { id: 'friend-2', name: 'Mira', phoneNumber: '0000000002' },
+  ];
+  expect(buildRemoteCopilotContacts(selected, 'Add 100 for lunch with Rohan')).toEqual([{ id: 'friend-1', name: 'Rohan' }]);
+  expect(buildRemoteCopilotContacts([], 'Pay device-only contact')).toEqual([]);
 });

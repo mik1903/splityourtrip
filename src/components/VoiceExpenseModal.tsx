@@ -27,6 +27,7 @@ import { useNotificationStore } from '../features/notifications/useNotificationS
 import { checkUpiCurrency, useUpiPaymentStore } from '../features/settlements/useUpiPaymentStore';
 import { TripMember, PaymentMode } from '../types/database';
 import { AppStorage } from '../lib/storage';
+import { requestCloudProcessingConsent } from '../lib/cloudProcessingConsent';
 import * as FileSystem from 'expo-file-system';
 import { scaleFont, moderateScale, useResponsive } from '../theme/responsive';
 import { formatCurrencyAmount, getUserCurrencyPreference } from '../services/currency';
@@ -113,6 +114,29 @@ export default function VoiceExpenseModal({
   const { colors, isDark } = useTheme();
   const { isSmall } = useResponsive();
   const { user, profile } = useAuthStore();
+  const voiceConsentRef = useRef<string | null>(null);
+  const voiceConsentPendingRef = useRef<Promise<boolean> | null>(null);
+  const voiceModalVisibleRef = useRef(visible);
+  voiceModalVisibleRef.current = visible;
+  useEffect(() => () => { voiceModalVisibleRef.current = false; voiceConsentRef.current = null; voiceConsentPendingRef.current = null; }, []);
+  const confirmVoiceProcessing = useCallback(async () => {
+    const id = user?.id;
+    if (!id || !voiceModalVisibleRef.current || useAuthStore.getState().user?.id !== id) return false;
+    if (voiceConsentRef.current === id) return true;
+    if (!voiceConsentPendingRef.current) {
+      const pending = requestCloudProcessingConsent('copilot');
+      voiceConsentPendingRef.current = pending;
+      try {
+        const accepted = await pending;
+        if (accepted && voiceConsentPendingRef.current === pending && voiceModalVisibleRef.current && useAuthStore.getState().user?.id === id) voiceConsentRef.current = id;
+      } finally {
+        if (voiceConsentPendingRef.current === pending) voiceConsentPendingRef.current = null;
+      }
+    } else {
+      await voiceConsentPendingRef.current;
+    }
+    return voiceConsentRef.current === id && voiceModalVisibleRef.current && useAuthStore.getState().user?.id === id;
+  }, [user?.id]);
   const {
     trips,
     members: rawMembers,
@@ -245,11 +269,9 @@ export default function VoiceExpenseModal({
     trips.forEach(t => {
       if (t.name) set.add(t.name.trim());
     });
-    contactsSummary.slice(0, 20).forEach(c => {
-      if (c.name) set.add(c.name.trim());
-    });
+    // Do not upload device address-book names for speech conditioning.
     return Array.from(set).slice(0, 30);
-  }, [tripMembersMap, rawMembers, trips, contactsSummary]);
+  }, [tripMembersMap, rawMembers, trips]);
 
   // Idempotency & Concurrency Guards to prevent duplicate/triplicate submissions
   const isStoppingListeningRef = useRef(false);
@@ -1803,7 +1825,7 @@ export default function VoiceExpenseModal({
 
       // Filter out Whisper ambient silence hallucinations (e.g., "The", "The The", "I'm")
       if (isWhisperHallucination(trimmed)) {
-        console.log('[VoiceModal] Ignored ambient silence hallucination:', trimmed);
+        console.log('[VoiceModal] Ignored ambient silence hallucination');
         setSpeechStatusMessage('Tap mic to speak');
         setSpeechStatusType('info');
         setIsAnalyzing(false);
@@ -1813,10 +1835,17 @@ export default function VoiceExpenseModal({
 
       // Prevent concurrent/overlapping turns
       if (isTurnProcessingRef.current) {
-        console.warn('[VoiceModal] Turn is already processing, ignoring duplicate input:', trimmed);
+        console.warn('[VoiceModal] Turn is already processing, ignoring duplicate input');
         return;
       }
       isTurnProcessingRef.current = true;
+      if (!(await confirmVoiceProcessing())) {
+        isTurnProcessingRef.current = false;
+        setIsAnalyzing(false);
+        setSpeechStatusType('info');
+        setSpeechStatusMessage('Cloud AI declined. Add expenses manually using the trip screen.');
+        return;
+      }
 
       // 1. Add user message
       const userMsg: CopilotMessage = {
@@ -1868,6 +1897,7 @@ export default function VoiceExpenseModal({
           userCurrency: await getUserCurrencyPreference(),
           recentExpenses,
           contacts: contactsSummary,
+          remoteContacts: contacts.map(c => ({ id: c.id, name: c.name })),
           pendingAction,
           friendContacts: contacts.map(c => ({
             id: c.id,
@@ -2061,6 +2091,8 @@ export default function VoiceExpenseModal({
       friendsSummary,
       recentExpenses,
       contactsSummary,
+      contacts,
+      confirmVoiceProcessing,
       pendingAction,
       executeSubmitExpense,
       executeUpdateExpense,
@@ -2073,6 +2105,11 @@ export default function VoiceExpenseModal({
 
   // Automatic Speech Recognition with speech metering & silence suppression
   const startAutomaticListening = useCallback(async () => {
+    if (!(await confirmVoiceProcessing())) {
+      setSpeechStatusType('info');
+      setSpeechStatusMessage('Cloud AI declined. You can add expenses manually.');
+      return;
+    }
     try {
       // Echo cancellation: Stop any TTS playing
       stopSpeaking();
@@ -2255,7 +2292,7 @@ export default function VoiceExpenseModal({
       setSpeechStatusMessage(`Microphone error: ${err?.message || 'Could not start recording'}`);
       setSpeechStatusType('error');
     }
-  }, [handleProcessUserTurn, selectedLanguage]);
+  }, [handleProcessUserTurn, selectedLanguage, confirmVoiceProcessing]);
 
   // Stop listening and process audio turn
   const stopAutomaticListening = useCallback(async () => {
@@ -2326,7 +2363,14 @@ export default function VoiceExpenseModal({
       setSpeechStatusType('info');
       setSpeechStatusMessage('Processing your speech with AI...');
 
+      // Closing the assistant or switching accounts discards pending audio locally.
+      if (!voiceModalVisibleRef.current || voiceConsentRef.current !== useAuthStore.getState().user?.id) {
+        await FileSystem.deleteAsync(recordedUri, { idempotent: true }).catch(() => {});
+        setIsAnalyzing(false);
+        return;
+      }
       const result = await transcribeAudioWithDetails(recordedUri, selectedLanguage, contextNames);
+      await FileSystem.deleteAsync(recordedUri, { idempotent: true }).catch(() => {});
       if (result.text && result.text.trim()) {
         const clean = result.text.trim();
         if (isWhisperHallucination(clean)) {
@@ -2363,6 +2407,8 @@ export default function VoiceExpenseModal({
       }
     } else {
       hasAutoStartedRef.current = false;
+      voiceConsentRef.current = null;
+      voiceConsentPendingRef.current = null;
       stopAutomaticListening();
       stopSpeaking();
     }

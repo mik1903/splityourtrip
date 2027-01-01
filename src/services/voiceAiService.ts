@@ -176,14 +176,14 @@ export async function transcribeAudioWithDetails(
             if (data?.text && typeof data.text === 'string' && data.text.trim().length > 0) {
               const candidate = data.text.trim();
               if (isWhisperHallucination(candidate)) {
-                console.log('[voiceAiService] Suppressed Whisper silence hallucination:', candidate);
+                console.log('[voiceAiService] Suppressed Whisper silence hallucination');
                 return { text: null, error: 'NO_SPEECH', message: 'No speech detected in audio.' };
               }
-              console.log(`[voiceAiService] Groq (${modelName}) transcription success:`, candidate);
+              console.log(`[voiceAiService] Groq (${modelName}) transcription success`);
               return { text: candidate, source: 'groq' };
             }
           } else {
-            console.warn(`[voiceAiService] Groq (${modelName}) API error response:`, groqRes.status, groqRes.body);
+            console.warn(`[voiceAiService] Groq (${modelName}) API error status:`, groqRes.status);
           }
         } catch (groqErr) {
           console.warn(`[voiceAiService] Groq (${modelName}) upload note:`, groqErr);
@@ -1012,6 +1012,16 @@ function buildContactChoiceTurn(params: {
  * Intelligently converses with the user, resolves ambiguities, asks for confirmation,
  * and operates all app features (expenses, delete expenses, contact splits, balances, settlements, navigation).
  */
+/** Only matching selected app contacts, without phone or other contact-book fields. */
+export function buildRemoteCopilotContacts(
+  selectedContacts: Array<Pick<CopilotContactSummary, 'id' | 'name'>>,
+  prompt: string
+): Array<Pick<CopilotContactSummary, 'id' | 'name'>> {
+  const words = prompt.toLowerCase().split(/[^a-z0-9]+/).filter(w => w.length >= 2 && !CONTACT_NAME_STOPWORDS.test(w));
+  return selectedContacts.filter(c => words.some(w => c.name.toLowerCase().includes(w)))
+    .slice(0, 45).map(c => ({ id: c.id, name: c.name }));
+}
+
 export async function runVoiceCopilot(params: {
   userPrompt: string;
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
@@ -1024,6 +1034,8 @@ export async function runVoiceCopilot(params: {
   friendsSummary?: any;
   recentExpenses?: CopilotRecentExpense[];
   contacts?: CopilotContactSummary[];
+  /** Only app-selected contacts are eligible for remote context. Device contacts remain local. */
+  remoteContacts?: Array<Pick<CopilotContactSummary, 'id' | 'name'>>;
   pendingAction?: CopilotAction | null;
   userCurrency?: string;
   friendContacts?: CopilotFriendContact[];
@@ -1040,6 +1052,7 @@ export async function runVoiceCopilot(params: {
     friendsSummary,
     recentExpenses = [],
     contacts = [],
+    remoteContacts = [],
     pendingAction,
     friendContacts = [],
   } = params;
@@ -1522,7 +1535,7 @@ ActiveTrip: ${activeTrip ? JSON.stringify({ id: activeTrip.id, name: activeTrip.
 Speaker(You): ${defaultPayer ? JSON.stringify({ id: defaultPayer.id, name: defaultPayer.display_name }) : 'Unknown'}
 Trips: ${JSON.stringify(candidateTrips)}
 MembersByTrip: ${JSON.stringify(membersSummary)}
-PendingAction: ${pendingAction ? JSON.stringify(pendingAction) : 'None'}
+PendingAction: ${pendingAction ? JSON.stringify(pendingAction, (key, value) => /phone(number|_number)?$/i.test(key) ? undefined : value) : 'None'}
 RecentExpenses: ${JSON.stringify(
   recentExpenses.slice(0, 15).map(e => ({
     id: e.id,
@@ -1533,24 +1546,7 @@ RecentExpenses: ${JSON.stringify(
     category: e.category,
   }))
 )}
-Contacts: ${JSON.stringify(
-  (() => {
-    const promptWords = cleanPrompt
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .filter(w => w.length >= 2 && !CONTACT_NAME_STOPWORDS.test(w));
-    const prioritized = [...contacts].sort((a, b) => {
-      const aMatch = promptWords.some(w => a.name.toLowerCase().includes(w)) ? 1 : 0;
-      const bMatch = promptWords.some(w => b.name.toLowerCase().includes(w)) ? 1 : 0;
-      return bMatch - aMatch;
-    });
-    return prioritized.slice(0, 45).map(c => ({
-      id: c.id,
-      name: c.name,
-      phone: c.phoneNumber || '',
-    }));
-  })()
-)}
+Contacts: ${JSON.stringify(buildRemoteCopilotContacts(remoteContacts, cleanPrompt))}
 Balances: ${JSON.stringify(balanceLines.slice(0, 15))}
 
 Rules:
@@ -1838,7 +1834,7 @@ Output JSON only:
 
         // Pre-guard 1: If user clearly instructed to delete or remove, NEVER allow ADD_EXPENSE
         if (isDeleteIntent && (!action || action.type === 'ADD_EXPENSE' || action.type === 'CONFIRM_ADD_EXPENSE' || action.type === 'NONE')) {
-          console.warn('[voiceAiService] Overriding hallucinated ADD_EXPENSE to DELETE_EXPENSE:', userPrompt);
+          console.warn('[voiceAiService] Overriding hallucinated ADD_EXPENSE to DELETE_EXPENSE');
           let matched = recentExpenses.find(
             e => e.description && lowerPrompt.includes(e.description.toLowerCase())
           );
@@ -2263,7 +2259,7 @@ Output JSON only:
   }
 
   // Graceful fallback to local rule-based intent engine
-  console.log('[voiceAiService] Falling back to intelligent local voice parser for:', userPrompt);
+  console.log('[voiceAiService] Falling back to intelligent local voice parser');
   return fallbackLocalVoiceParser(params);
 }
 

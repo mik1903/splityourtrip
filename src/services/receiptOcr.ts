@@ -15,6 +15,7 @@ export interface OcrResult {
 
 export interface RecognizeTextOptions {
   localOnly?: boolean;
+  allowCloud?: boolean;
 }
 
 // Cluster of high-availability OCR API keys for continuous uptime & zero rate-limiting
@@ -322,7 +323,7 @@ async function callOcrSpaceEngine(
     if (signal.aborted || err?.name === 'AbortError') {
       return { text: '', confidence: -1, errored: false };
     }
-    console.log(`[receiptOcr] OCR key ${apiKey.slice(0, 4)}... engine ${engine} failed:`, err);
+    console.log(`[receiptOcr] OCR engine ${engine} failed`);
     return { text: '', confidence: -1, errored: true };
   } finally {
     clearTimeout(timeoutId);
@@ -395,8 +396,9 @@ async function recognizeTextInternal(
     throw new Error('No image URI provided for OCR');
   }
 
+  const textCacheKey = `${imageUri}::${options?.allowCloud === true && !options.localOnly}`;
   if (!localReader) {
-    const cached = getCachedText(imageUri);
+    const cached = getCachedText(textCacheKey);
     if (cached) {
       return { text: cached.text, base64Data: cached.base64Data };
     }
@@ -415,7 +417,7 @@ async function recognizeTextInternal(
         const parsed = parseUpiReceipt(trimmedText);
         bestAmountConfidence = parsed.confidence.amount;
         if (parsed.amountChoicesPaise || bestAmountConfidence >= HIGH_CONFIDENCE_THRESHOLD) {
-          setCachedText(imageUri, trimmedText);
+          setCachedText(textCacheKey, trimmedText);
           return { text: trimmedText };
         }
       }
@@ -425,7 +427,7 @@ async function recognizeTextInternal(
   }
 
   // Live camera preview probes must stay strictly on-device.
-  if (options?.localOnly) {
+  if (!localReader && (options?.localOnly || options?.allowCloud !== true)) {
     return { text: bestText };
   }
 
@@ -455,13 +457,13 @@ async function recognizeTextInternal(
     bestAmountConfidence = raceResult.confidence;
 
     if (bestText && (bestAmountConfidence >= HIGH_CONFIDENCE_THRESHOLD || !raceResult.allErrored)) {
-      setCachedText(imageUri, bestText, base64Data);
+      setCachedText(textCacheKey, bestText, base64Data);
       return { text: bestText, base64Data };
     }
   }
 
   if (bestText) {
-    setCachedText(imageUri, bestText, base64Data);
+    setCachedText(textCacheKey, bestText, base64Data);
   }
   return { text: bestText, base64Data };
 }
@@ -483,20 +485,27 @@ export async function recognizeTextFromImage(
  */
 export async function extractPaymentFromScreenshot(
   imageUri: string,
-  additionalText?: string | null
+  additionalText?: string | null,
+  options?: RecognizeTextOptions
 ): Promise<OcrResult> {
-  const cacheKey = `${imageUri}::${additionalText || ''}`;
+  const allowCloud = options?.allowCloud === true && !options?.localOnly;
+  const cacheKey = `${imageUri}::${additionalText || ''}::${allowCloud}`;
   if (!localReader) {
     const cached = getCachedResult(cacheKey);
     if (cached) return cached;
   }
 
-  const { text: rawText, base64Data } = await recognizeTextInternal(imageUri);
+  const { text: rawText, base64Data } = await recognizeTextInternal(imageUri, { allowCloud, localOnly: !allowCloud });
   const combined = additionalText ? `${rawText}\n\n${additionalText}` : rawText;
   const parsed = parseUpiReceipt(combined);
 
   if (localReader) {
     return { rawText: combined, parsed, imageUri };
+  }
+  if (!allowCloud) {
+    const localResult = { rawText: combined, parsed, imageUri };
+    setCachedResult(cacheKey, localResult);
+    return localResult;
   }
 
   // Fast path: when OCR + parser already extracted a high-confidence payment amount cleanly,

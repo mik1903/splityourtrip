@@ -16,6 +16,7 @@ import * as ImagePicker from 'expo-image-picker';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { extractPaymentFromScreenshot } from '../services/receiptOcr';
+import { requestCloudProcessingConsent } from '../lib/cloudProcessingConsent';
 import { AmountChoices, scannedAmount } from '../services/receiptAmountReview';
 import { useTheme } from '../theme/useThemeStore';
 import { useResponsive } from '../theme/responsive';
@@ -134,7 +135,8 @@ export default function BillScannerModal({
       setIsProcessing(true);
       setProcessingStatus('Reading receipt & payment details...');
 
-      const { parsed } = await extractPaymentFromScreenshot(uri);
+      const allowCloud = await requestCloudProcessingConsent('receipt');
+      const { parsed } = await extractPaymentFromScreenshot(uri, null, { allowCloud });
 
       const { amount, amountChoicesPaise } = scannedAmount(parsed);
 

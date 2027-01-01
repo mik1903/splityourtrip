@@ -25,6 +25,7 @@ import { useTripStore, findMyMember } from '../src/features/trips/useTripStore';
 import { useContactsStore, FriendContact } from '../src/features/contacts/useContactsStore';
 import { useAuthStore } from '../src/features/auth/useAuthStore';
 import { formatCurrencyAmount } from '../src/services/currency';
+import { requestCloudProcessingConsent } from '../src/lib/cloudProcessingConsent';
 import { extractPaymentFromScreenshot, extractPaymentFromText, getNativeSharedData, clearNativeSharedData, subscribeToSharedData, NativeSharedData } from '../src/services/receiptOcr';
 import {
   computeRecentActivityMaps,
@@ -332,7 +333,9 @@ export default function SharedPaymentScreen() {
       setReceiverName('');
       setUpiTxnId('');
       setSharedText(extraText || null);
-      const result = await extractPaymentFromScreenshot(uri, extraText);
+      const allowCloud = await requestCloudProcessingConsent('receipt');
+      if (revision !== scanRevision.current) return;
+      const result = await extractPaymentFromScreenshot(uri, extraText, { allowCloud });
       if (revision === scanRevision.current) applyParsedPayment(result.parsed);
     } catch (e: any) {
       if (revision !== scanRevision.current) return;

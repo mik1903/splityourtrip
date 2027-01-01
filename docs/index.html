@@ -163,7 +163,7 @@
       <h1>Privacy Policy</h1>
       <div class="meta">
         <strong>Application:</strong> Split Your Trip (com.splityourtrip)<br>
-        <strong>Last Updated:</strong> October 14, 2026
+        <strong>Last Updated:</strong> January 1, 2027
       </div>
     </div>
 
@@ -201,7 +201,7 @@
         <li>Trip titles, destinations, descriptions, and participant lists.</li>
         <li>Expense details (amounts, categories, currencies, payer, and members involved in the split).</li>
         <li>Settlement records, payment confirmation notes, and optional UPI ID details for settling balances.</li>
-        <li>Receipt or bill images that you choose to upload with an expense.</li>
+        <li>Receipt or bill images that you choose to upload with an expense, and chat messages or media you choose to share with participants.</li>
       </ul>
     </div>
 
@@ -209,10 +209,11 @@
       <h3>C. Device Permissions & Optional Data</h3>
       <p>The App may request access to certain features on your device only when needed:</p>
       <ul>
-        <li><strong>Contacts (Optional - READ_CONTACTS):</strong> If you choose to grant access, we use your device contacts strictly to let you search and select friends to invite to a trip. We <em>do not</em> upload your address book to our servers, and we never share your contacts with third parties.</li>
+        <li><strong>Contacts (Optional - READ_CONTACTS):</strong> If you choose to grant access, we use your device contacts strictly to let you search and select friends to invite to a trip. Your device address book is processed locally. Details of an individual you deliberately add to an account or trip can be saved with that trip. The whole address book is not uploaded as AI context.</li>
         <li><strong>Camera & Media / Storage (Optional):</strong> Used only when you take a photo of an expense receipt or choose an image from your gallery as a trip cover or bill attachment.</li>
         <li><strong>Push Notifications (Optional):</strong> We collect your device push token to send timely notifications about newly added expenses, updated settlements, or trip chat messages.</li>
-        <li><strong>Location (Optional):</strong> Used only if you choose to tag an expense or trip with a location name.</li>
+        <li><strong>Voice and cloud receipt recognition (Optional):</strong> If you allow cloud processing, voice recordings, prompts, relevant trip/member and expense context, or selected receipt images and extracted payment details are sent to the listed processing providers to perform the requested feature. You can decline and use the regular expense screens or local scanning when available. Your device address book is not uploaded as AI context.</li>
+        <li><strong>Location (Optional):</strong> Used when you choose to search, tag or plan a location; selected place names and coordinates can be saved with expenses, trips, routes and polls.</li>
       </ul>
     </div>
 
@@ -229,11 +230,15 @@
     <p>We only share information under strict and limited circumstances:</p>
     <ul>
       <li><strong>With Trip Participants:</strong> Any expenses, receipts, or comments you add to a trip are shared only with the other verified members of that specific trip.</li>
-      <li><strong>Trusted Third-Party Service Providers:</strong> We work with trusted infrastructure providers that process data on our behalf under strict confidentiality agreements:
+      <li><strong>Trusted Third-Party Service Providers:</strong> We use the following service providers to deliver the features you choose:
         <ul>
           <li><strong>Supabase:</strong> For secure database management, user authentication, and encrypted data storage.</li>
           <li><strong>Google Identity Services:</strong> For secure OAuth sign-in authentication.</li>
-          <li><strong>Expo & Firebase Cloud Messaging (FCM):</strong> For delivering push notifications to your mobile device.</li>
+          <li><strong>Expo &amp; Firebase Cloud Messaging (FCM):</strong> For delivering push notifications to your mobile device.</li>
+          <li><strong>OCR.space and Groq:</strong> Optional cloud receipt recognition and AI expense processing after you explicitly allow it. Receipt images/text may include financial and transaction details.</li>
+          <li><strong>Groq, Hugging Face and Wit.ai:</strong> Optional voice transcription when configured; Groq handles optional AI assistant turns with relevant trip/member/expense and balance context. Browser speech recognition may process audio on web. Each service handles data under its own privacy terms.</li>
+          <li><strong>OpenStreetMap/Nominatim, Overpass, Photon/Komoot, Geoapify, CARTO and Esri:</strong> Place search, geocoding and map display may transmit search terms, coordinates and standard connection information when used.</li>
+          <li><strong>Google Drive:</strong> If you enable a personal backup, your trip, expense, attachment and chat backup is stored in your own connected Drive account.</li>
         </ul>
       </li>
       <li><strong>Legal Requirements:</strong> We may disclose information if required by applicable law, regulation, or legal process.</li>
